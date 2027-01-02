@@ -52,33 +52,11 @@ public struct FrontmostApplicationInfo: Sendable, Equatable {
     }
 }
 
-/// Result of a single Accessibility string attribute read, distinguishing unsupported/empty
-/// values from Mach IPC failures or timeouts so password-field detection fails closed.
+/// Result of a single Accessibility string attribute read.
 public enum AXStringReadResult: Sendable, Equatable {
     case value(String)
     case unsupportedOrNoValue
     case failed(Int32)
-}
-
-/// Focused Accessibility element role metadata inspected BEFORE reading any selection.
-public struct FocusedAXElementRoles: Sendable, Equatable {
-    public let role: String?
-    public let subrole: String?
-
-    public init(role: String?, subrole: String?) {
-        self.role = role
-        self.subrole = subrole
-    }
-
-    /// True when the focused control is a password / secure text input field (case-insensitive).
-    public var isSecureTextField: Bool {
-        let r = (role ?? "").lowercased()
-        let s = (subrole ?? "").lowercased()
-        return r.contains("axsecuretextfield")
-            || r.contains("axpasswordfield")
-            || s.contains("axsecuretextfield")
-            || s.contains("axpasswordfield")
-    }
 }
 
 /// Per-probe Accessibility session reusing a single application, focused window, and
@@ -576,9 +554,10 @@ public final class ContextProbeService: Sendable {
         // L3: Atomic focused UI element selection.
         var selectedText = ""
         if let acquireTimeout = clampedHopTimeout(until: deadline),
-           session.acquireFocusedElement(timeout: acquireTimeout)
+           session.acquireFocusedElement(timeout: acquireTimeout),
+           let selectionTimeout = clampedHopTimeout(until: deadline)
         {
-            selectedText = readSafeSelectedText(from: session, deadline: deadline)
+            selectedText = session.readFocusedSelectedText(timeout: selectionTimeout) ?? ""
         }
 
         let rawSnapshot = EphemeralContextSnapshot(
@@ -592,50 +571,6 @@ public final class ContextProbeService: Sendable {
             windowID: topWindow.windowID
         )
         return ContextSanitizer.sanitize(snapshot: rawSnapshot)
-    }
-
-    /// Reads `AXSelectedText` from the already-acquired focused element handle ONLY when:
-    /// 1. `AXRole` succeeds with a non-empty value (fail-closed on timeout, IPC error, or empty).
-    /// 2. `AXSubrole` succeeds or explicitly returns `.unsupportedOrNoValue` (fail-closed on error/timeout).
-    /// 3. Neither `role` nor `subrole` matches `AXSecureTextField` / `AXPasswordField`.
-    private func readSafeSelectedText(
-        from session: any AXProbeSession,
-        deadline: TimeInterval
-    ) -> String {
-        guard let roleTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        guard case let .value(role) = session.readFocusedRole(timeout: roleTimeout) else {
-            return ""
-        }
-        let trimmedRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRole.isEmpty else {
-            return ""
-        }
-
-        guard let subroleTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        let subrole: String?
-        switch session.readFocusedSubrole(timeout: subroleTimeout) {
-        case let .value(value):
-            subrole = value
-        case .unsupportedOrNoValue:
-            subrole = nil
-        case .failed:
-            // Fail closed on IPC error or timeout rather than risking a password read.
-            return ""
-        }
-
-        let roles = FocusedAXElementRoles(role: trimmedRole, subrole: subrole)
-        guard !roles.isSecureTextField else {
-            return ""
-        }
-
-        guard let selectionTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        return session.readFocusedSelectedText(timeout: selectionTimeout) ?? ""
     }
 
     private func remainingTime(until deadline: TimeInterval) -> TimeInterval {

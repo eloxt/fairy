@@ -211,8 +211,7 @@ final class QuickChatV2Tests: XCTestCase {
         let engine = probeEngine ?? QuickChatElementProbeEngine(
             windowListProvider: StaticWindowListProvider(windows: []),
             axReader: CountingAXReader { _, _ in [] },
-            isAXTrusted: isAXTrusted,
-            ownPID: 99999
+            isAXTrusted: isAXTrusted
         )
         let capture = screenCaptureService ?? ScreenCaptureService(preflightPermission: { false })
 
@@ -358,10 +357,11 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertEqual(recorder.lock.withLock { recorder.receivedExcluded }, [1001, 1002])
     }
 
-    // MARK: - 3. QuickChatElementProbeEngine Heuristics, ForbiddenTargets, AXSecureTextField & Marquee Overlap
+    // MARK: - 3. QuickChatElementProbeEngine Heuristics, Unrestricted Apps, Own-Process Windows & Marquee Attribution
 
-    func test03_ElementProbeEngineAncestorClimbWindowClampForbiddenAndSecureFieldCircuitBreakers() {
+    func test03_ElementProbeEngineAncestorClimbWindowClampUnrestrictedAppsAndOwnProcessWindows() {
         let primaryH: CGFloat = 900
+        let currentPID = ProcessInfo.processInfo.processIdentifier
         let mailWindow = QuickChatWindowCandidate(
             windowID: 501,
             ownerPID: 4200,
@@ -372,11 +372,19 @@ final class QuickChatV2Tests: XCTestCase {
         )
         let fairyOverlay = QuickChatWindowCandidate(
             windowID: 901,
-            ownerPID: 99999,
+            ownerPID: currentPID,
             bundleID: "com.eloxt.fairy",
             appName: "Fairy",
             windowTitle: "",
             cgBounds: CGRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        let fairyMainWindow = QuickChatWindowCandidate(
+            windowID: 902,
+            ownerPID: currentPID,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "Fairy — Settings",
+            cgBounds: CGRect(x: 20, y: 600, width: 320, height: 260)
         )
         let passwordWindow = QuickChatWindowCandidate(
             windowID: 502,
@@ -388,8 +396,26 @@ final class QuickChatV2Tests: XCTestCase {
         )
 
         // A. Semantic ancestor climb (tiny leaf -> AXRow) + window bounds clamp + < 92% cap
-        let axReader = CountingAXReader { _, _ in
-            [
+        let axReader = CountingAXReader { pid, pt in
+            if pid == 4300 {
+                return [
+                    QuickChatAXNodeSnapshot(
+                        role: "AXRow",
+                        cgFrame: CGRect(x: 1140, y: 180, width: 240, height: 48),
+                        value: "GitHub Recovery Entry"
+                    ),
+                ]
+            }
+            if pid == currentPID {
+                return [
+                    QuickChatAXNodeSnapshot(
+                        role: "AXGroup",
+                        cgFrame: CGRect(x: 40, y: 640, width: 260, height: 80),
+                        value: "Fairy Settings Panel"
+                    ),
+                ]
+            }
+            return [
                 QuickChatAXNodeSnapshot(
                     role: "AXStaticText",
                     cgFrame: CGRect(x: 200, y: 200, width: 22, height: 14),
@@ -410,11 +436,11 @@ final class QuickChatV2Tests: XCTestCase {
         }
 
         let engine = QuickChatElementProbeEngine(
-            windowListProvider: StaticWindowListProvider(windows: [fairyOverlay, mailWindow, passwordWindow]),
+            windowListProvider: StaticWindowListProvider(windows: [fairyOverlay, fairyMainWindow, mailWindow, passwordWindow]),
             axReader: axReader,
-            isAXTrusted: { true },
-            ownPID: 99999
+            isAXTrusted: { true }
         )
+        // Only QuickChat overlay windowID (901) is mechanically excluded; Fairy's own Main/Settings window (902) is NOT excluded!
         engine.setExcludedWindowIDs([901])
 
         // AppKit y = 900 - 210 = 690 -> CG y = 210 (inside Mail window)
@@ -426,34 +452,43 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertTrue(mailResult?.snippet.contains("Server-side auto-upgrade") == true)
         XCTAssertEqual(axReader.callCount, 1)
 
-        // B. ForbiddenTargets pre-check: hovering 1Password MUST NOT invoke AX IPC!
+        // B. 1Password is no longer blocked: hovering it invokes AX IPC and returns normal .element hit
         let pwResult = engine.probeSync(atAppKitPoint: CGPoint(x: 1200, y: 690), primaryScreenHeight: primaryH)
         XCTAssertNotNil(pwResult)
-        XCTAssertEqual(pwResult?.kind, .protected)
-        XCTAssertTrue(pwResult?.isProtected == true)
-        XCTAssertEqual(axReader.callCount, 1, "ForbiddenTargets must short-circuit BEFORE any AX IPC call")
+        XCTAssertEqual(pwResult?.kind, .element)
+        XCTAssertEqual(pwResult?.appName, "1Password")
+        XCTAssertEqual(pwResult?.windowTitle, "Personal Vault")
+        XCTAssertEqual(pwResult?.extractedText, "GitHub Recovery Entry")
+        XCTAssertEqual(axReader.callCount, 2)
 
-        // C. AXSecureTextField circuit breaker
+        // B2. Fairy's own Main/Settings window (same PID, NOT in excludingWindowIDs) is hit & probed normally!
+        // AppKit y = 900 - 680 = 220 -> CG y = 680 (inside fairyMainWindow, and also under excluded fairyOverlay 901)
+        let fairyMainResult = engine.probeSync(atAppKitPoint: CGPoint(x: 120, y: 220), primaryScreenHeight: primaryH)
+        XCTAssertNotNil(fairyMainResult)
+        XCTAssertEqual(fairyMainResult?.kind, .element)
+        XCTAssertEqual(fairyMainResult?.windowID, 902, "Fairy Main/Settings window must be probeable when not in excludingWindowIDs")
+        XCTAssertEqual(fairyMainResult?.appName, "Fairy")
+        XCTAssertEqual(fairyMainResult?.extractedText, "Fairy Settings Panel")
+
+        // C. AXSecureTextField is no longer blocked: returns normal .element with text preserved
         let secureReader = CountingAXReader { _, _ in
             [
                 QuickChatAXNodeSnapshot(
                     role: "AXTextField",
                     subrole: "AXSecureTextField",
                     cgFrame: CGRect(x: 200, y: 200, width: 220, height: 30),
-                    value: "super-secret-password"
+                    value: "field-content-value"
                 ),
             ]
         }
         let secureEngine = QuickChatElementProbeEngine(
             windowListProvider: StaticWindowListProvider(windows: [mailWindow]),
             axReader: secureReader,
-            isAXTrusted: { true },
-            ownPID: 99999
+            isAXTrusted: { true }
         )
         let secureResult = secureEngine.probeSync(atAppKitPoint: CGPoint(x: 240, y: 690), primaryScreenHeight: primaryH)
-        XCTAssertEqual(secureResult?.kind, .protected)
-        XCTAssertTrue(secureResult?.isProtected == true)
-        XCTAssertEqual(secureResult?.extractedText, "")
+        XCTAssertEqual(secureResult?.kind, .element)
+        XCTAssertEqual(secureResult?.extractedText, "field-content-value")
 
         // D. Accessibility denied -> graceful window fallback (zero AX IPC calls)
         let degradedReader = CountingAXReader { _, _ in
@@ -463,22 +498,27 @@ final class QuickChatV2Tests: XCTestCase {
         let degradedEngine = QuickChatElementProbeEngine(
             windowListProvider: StaticWindowListProvider(windows: [mailWindow]),
             axReader: degradedReader,
-            isAXTrusted: { false },
-            ownPID: 99999
+            isAXTrusted: { false }
         )
         let degradedResult = degradedEngine.probeSync(atAppKitPoint: CGPoint(x: 240, y: 690), primaryScreenHeight: primaryH)
         XCTAssertEqual(degradedResult?.kind, .window)
         XCTAssertTrue(degradedResult?.axDegraded == true)
         XCTAssertEqual(degradedResult?.cgFrame, mailWindow.cgBounds)
 
-        // E. Marquee overlap with unoccluded vs occluded ForbiddenTargets window
-        let overlappingUnoccluded = QuickChatAXSelectionPolicy.validateMarquee(
-            cgRect: CGRect(x: 1050, y: 100, width: 200, height: 200),
-            windows: [mailWindow, passwordWindow],
-            excludingPID: 99999,
-            excludingWindowIDs: []
+        // E. Marquee attribution works for 1Password and Fairy Main window while still mechanically excluding overlay windowID 901
+        let marqueeOver1Password = QuickChatAXSelectionPolicy.validateMarquee(
+            cgRect: CGRect(x: 1140, y: 120, width: 200, height: 200),
+            windows: [fairyOverlay, mailWindow, passwordWindow],
+            excludingWindowIDs: [901]
         )
-        XCTAssertTrue(overlappingUnoccluded.isProtected, "Marquee touching unoccluded 1Password must fail closed")
+        XCTAssertEqual(marqueeOver1Password.primaryWindow?.appName, "1Password")
+
+        let marqueeOverFairyMain = QuickChatAXSelectionPolicy.validateMarquee(
+            cgRect: CGRect(x: 40, y: 620, width: 200, height: 180),
+            windows: [fairyOverlay, fairyMainWindow, mailWindow],
+            excludingWindowIDs: [901]
+        )
+        XCTAssertEqual(marqueeOverFairyMain.primaryWindow?.windowID, 902, "Marquee must attribute Fairy Main window while skipping excluded overlay 901")
 
         let coveringWindow = QuickChatWindowCandidate(
             windowID: 503,
@@ -491,10 +531,8 @@ final class QuickChatV2Tests: XCTestCase {
         let overlappingOccluded = QuickChatAXSelectionPolicy.validateMarquee(
             cgRect: CGRect(x: 1150, y: 120, width: 200, height: 200),
             windows: [coveringWindow, passwordWindow],
-            excludingPID: 99999,
             excludingWindowIDs: []
         )
-        XCTAssertFalse(overlappingOccluded.isProtected, "Fully occluded forbidden window beneath Safari should not block marquee")
         XCTAssertEqual(overlappingOccluded.primaryWindow?.appName, "Safari")
     }
 
@@ -559,8 +597,7 @@ final class QuickChatV2Tests: XCTestCase {
                     ),
                 ]
             },
-            isAXTrusted: { true },
-            ownPID: 99999
+            isAXTrusted: { true }
         )
 
         let fakeCache = ShareableContentCache(
@@ -833,9 +870,6 @@ final class QuickChatV2Tests: XCTestCase {
             "quickchat.v2.picker.hint_accessibility",
             "quickchat.v2.picker.hint_permissions",
             "quickchat.v2.picker.hint_screen_recording",
-            "quickchat.v2.picker.protected_marquee",
-            "quickchat.v2.picker.protected_target",
-            "quickchat.v2.picker.protected_window",
             "quickchat.v2.picker.screen_region",
             "quickchat.v2.source.empty_caption",
             "quickchat.v2.source.preview_title",
@@ -984,12 +1018,11 @@ final class QuickChatV2Tests: XCTestCase {
             canvas.appearance = mode.appearance
             canvas.setAvatarImage(avatarImg)
             let highlightRect = CGRect(x: 64, y: 86, width: 512, height: 88)
-            canvas.updateHighlight(localRect: highlightRect, isProtected: false, animated: false)
+            canvas.updateHighlight(localRect: highlightRect, animated: false)
             canvas.updateChip(
                 appIcon: mailIcon,
                 appName: "Mail",
                 snippet: "Server-side auto-upgrade…",
-                isProtected: false,
                 isMonospaceDimensions: false,
                 selectionLocalRect: highlightRect
             )
@@ -1044,7 +1077,7 @@ final class QuickChatV2Tests: XCTestCase {
                 let lockedCanvas = QuickChatPickerCanvasView(frame: stage2Host.bounds)
                 lockedCanvas.appearance = mode.appearance
                 lockedCanvas.setAvatarImage(avatarImg)
-                lockedCanvas.updateHighlight(localRect: lockedRect, isProtected: false, animated: false)
+                lockedCanvas.updateHighlight(localRect: lockedRect, animated: false)
                 lockedCanvas.updateCursorAvatar(localFrame: dockedFrame, visible: true)
                 stage2Host.addSubview(lockedCanvas)
 
@@ -1211,41 +1244,46 @@ final class QuickChatV2Tests: XCTestCase {
         hotWin.orderOut(nil)
     }
 
-    // MARK: - 10. R2 Security Circuit Breakers (R1-P0-1, R1-P0-2, R1-P0-3, R1-P1-2, R1-P1-3)
+    // MARK: - 10. Unrestricted Apps, Private Windows, System Settings, Translucent Overlays, AX Title Fallback & Mechanical Exclusion
 
     @MainActor
-    func test10_R2SecurityCircuitBreakersPrivateWindowSubtreeHighLayerUnresolvedTranslucentAndAXTitle() async throws {
+    func test10_UnrestrictedAppsPrivateWindowsSystemSettingsAXTitleFallbackAndMechanicalExclusion() async throws {
         let primaryH: CGFloat = 900
 
-        // R1-P0-1: Private browsing window single-click MUST return kind == .protected & isProtected == true
+        // 1. Private browsing window single-click probes normally via AX and captures screenshot + context + source badge
         let safariPrivate = QuickChatWindowCandidate(
             windowID: 610,
             ownerPID: 6100,
             bundleID: "com.apple.Safari",
             appName: "Safari",
-            windowTitle: "Banking — Private Browsing",
+            windowTitle: "Docs — Private Browsing",
             cgBounds: CGRect(x: 100, y: 100, width: 800, height: 600)
         )
         let axPrivateReader = CountingAXReader { _, _ in
-            XCTFail("Private browsing window must fail closed BEFORE AX IPC!")
-            return []
+            [
+                QuickChatAXNodeSnapshot(
+                    role: "AXRow",
+                    cgFrame: CGRect(x: 200, y: 200, width: 420, height: 60),
+                    value: "Error at /Users/dev/app/main.swift:42"
+                ),
+            ]
         }
         let privateEngine = QuickChatElementProbeEngine(
             windowListProvider: StaticWindowListProvider(windows: [safariPrivate]),
             axReader: axPrivateReader,
-            isAXTrusted: { true },
-            ownPID: 99999
+            isAXTrusted: { true }
         )
         let privateResult = privateEngine.probeSync(atAppKitPoint: CGPoint(x: 300, y: 650), primaryScreenHeight: primaryH)
-        XCTAssertEqual(privateResult?.kind, .protected)
-        XCTAssertEqual(privateResult?.isProtected, true)
-        XCTAssertEqual(privateResult?.privateBrowsingRedacted, true)
-        XCTAssertEqual(axPrivateReader.callCount, 0)
+        XCTAssertEqual(privateResult?.kind, .element)
+        XCTAssertEqual(privateResult?.appName, "Safari")
+        XCTAssertEqual(privateResult?.windowTitle, "Docs — Private Browsing")
+        XCTAssertEqual(privateResult?.extractedText, "Error at /Users/dev/app/main.swift:42")
+        XCTAssertEqual(axPrivateReader.callCount, 1)
 
-        // Secondary defense in QuickChatCoordinator: privateBrowsingRedacted blocks capture & outbound context
+        // End-to-end QuickChatCoordinator capture + outbound context + source badge for Private Browsing / System Settings / 1Password
         final class CaptureFlag: @unchecked Sendable {
             let lock = NSLock()
-            var called = false
+            var count = 0
         }
         let capFlag = CaptureFlag()
         let fakeCache = ShareableContentCache(provider: {
@@ -1256,7 +1294,7 @@ final class QuickChatV2Tests: XCTestCase {
             cache: fakeCache,
             preflightPermission: { true },
             rectCapturer: { _, _, _, _ in
-                capFlag.lock.withLock { capFlag.called = true }
+                capFlag.lock.withLock { capFlag.count += 1 }
                 return Self.makeSolidCGImage()
             }
         )
@@ -1265,86 +1303,53 @@ final class QuickChatV2Tests: XCTestCase {
             coord.dismissImmediately()
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
-        let forgedPrivateSelection = QuickChatPickedSelection(
+
+        let privateSelection = QuickChatPickedSelection(
             appKitRect: CGRect(x: 100, y: 200, width: 400, height: 200),
             cgRect: CGRect(x: 100, y: 500, width: 400, height: 200),
             displayID: CGMainDisplayID(),
             isCustomRegion: false,
-            isProtected: false, // Even if caller forgot isProtected, privateBrowsingRedacted must fail closed!
-            snapshot: EphemeralContextSnapshot(appName: "Safari", privateBrowsingRedacted: true),
+            snapshot: privateResult!.toSanitizedSnapshot(),
             appIcon: nil,
-            snippet: ""
+            snippet: privateResult!.snippet
         )
-        coord.enterStage2Capsule(selection: forgedPrivateSelection, initialText: "")
-        XCTAssertNil(coord.buildOutboundEphemeralContext(), "Secondary defense must block outbound context when privateBrowsingRedacted == true")
-        XCTAssertFalse(capFlag.lock.withLock { capFlag.called }, "Secondary defense must never capture private browsing window")
+        coord.enterStage2Capsule(selection: privateSelection, initialText: "")
+        let captured = await waitUntil(timeoutSeconds: 2.0) { coord.capturedScreenshot != nil }
+        XCTAssertTrue(captured, "Private browsing selection must capture region screenshot normally")
+        XCTAssertGreaterThanOrEqual(capFlag.lock.withLock { capFlag.count }, 1)
+        let outbound = coord.buildOutboundEphemeralContext()
+        XCTAssertEqual(outbound?.appName, "Safari")
+        XCTAssertEqual(outbound?.windowTitle, "Docs — Private Browsing")
+        XCTAssertEqual(outbound?.selectedText, "Error at /Users/dev/app/main.swift:42")
+        XCTAssertNotNil(outbound?.screenshotBase64)
+        XCTAssertNotNil(coord.buildSourceBadgeForCurrentSelection())
 
-        // R1-P0-2: Form parent container with secure descendant OR timed-out security scan MUST fail closed!
+        // 2. Normal-layer window beneath high-layer system HUD is hit cleanly
         let normalWin = QuickChatWindowCandidate(
             windowID: 611,
             ownerPID: 6101,
-            bundleID: "com.apple.Safari",
-            appName: "Safari",
-            windowTitle: "Login Portal",
+            bundleID: "com.apple.systempreferences",
+            appName: "System Settings",
+            windowTitle: "Privacy & Security",
             cgBounds: CGRect(x: 100, y: 100, width: 900, height: 600)
         )
-        let secureDescendantOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 30, height: 14), value: "Password"),
-                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), containsSecureDescendant: true),
-            ],
-            windowBounds: normalWin.cgBounds
-        )
-        XCTAssertEqual(secureDescendantOutcome, .protectedSecureField)
-
-        let scanTimeoutOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), securityScanFailedOrTimedOut: true),
-            ],
-            windowBounds: normalWin.cgBounds
-        )
-        XCTAssertEqual(scanTimeoutOutcome, .protectedSecureField)
-
-        // R1-P0-3: High-layer SecurityAgent / TouchID & unresolved PID caught BEFORE layer filter in both hitTest & marquee!
-        let securityAgentHighLayer = QuickChatWindowCandidate(
+        let highLayerHUD = QuickChatWindowCandidate(
             windowID: 612,
             ownerPID: 6102,
             bundleID: "",
-            appName: "SecurityAgent",
-            windowTitle: "Authentication",
+            appName: "SystemHUD",
+            windowTitle: "HUD",
             cgBounds: CGRect(x: 200, y: 200, width: 400, height: 220),
             layer: 1000
         )
-        let unresolvedWin = QuickChatWindowCandidate(
-            windowID: 613,
-            ownerPID: 0,
-            bundleID: "",
-            appName: "",
-            windowTitle: "",
-            cgBounds: CGRect(x: 200, y: 200, width: 400, height: 220),
-            layer: 500,
-            isUnresolvedIdentity: true
-        )
-        XCTAssertTrue(securityAgentHighLayer.isForbidden)
-        XCTAssertTrue(unresolvedWin.isForbidden)
-
-        let hitHighLayer = QuickChatAXSelectionPolicy.hitTestTopWindow(
+        let hitBelowHighLayer = QuickChatAXSelectionPolicy.hitTestTopWindow(
             at: CGPoint(x: 300, y: 300),
-            windows: [securityAgentHighLayer, normalWin],
-            excludingPID: 99999,
+            windows: [highLayerHUD, normalWin],
             excludingWindowIDs: []
         )
-        XCTAssertEqual(hitHighLayer?.windowID, 612, "High-layer SecurityAgent must NOT be skipped past to reveal normalWin")
+        XCTAssertEqual(hitBelowHighLayer?.windowID, 611, "System Settings window must be hit cleanly")
 
-        let marqueeHighLayer = QuickChatAXSelectionPolicy.validateMarquee(
-            cgRect: CGRect(x: 220, y: 220, width: 200, height: 150),
-            windows: [unresolvedWin, normalWin],
-            excludingPID: 99999,
-            excludingWindowIDs: []
-        )
-        XCTAssertTrue(marqueeHighLayer.isProtected, "High-layer unresolved process window must fail closed in marquee")
-
-        // R1-P1-2: Translucent overlay above 1Password must NOT subtract from uncoveredRects!
+        // 3. Translucent overlay (alpha < 0.99) above 1Password does not occlude 1Password in marquee attribution
         let translucentOverlay = QuickChatWindowCandidate(
             windowID: 614,
             ownerPID: 6104,
@@ -1368,12 +1373,11 @@ final class QuickChatV2Tests: XCTestCase {
         let marqueeThroughTranslucent = QuickChatAXSelectionPolicy.validateMarquee(
             cgRect: CGRect(x: 180, y: 180, width: 200, height: 200),
             windows: [translucentOverlay, vaultWin],
-            excludingPID: 99999,
             excludingWindowIDs: []
         )
-        XCTAssertTrue(marqueeThroughTranslucent.isProtected, "Translucent alpha < 0.99 window must not occlude underlying 1Password")
+        XCTAssertNotNil(marqueeThroughTranslucent.primaryWindow)
 
-        // R1-P1-3: Empty kCGWindowName (Screen Recording denied) falls back to AXWindow title & protects private/vault windows
+        // 4. Empty kCGWindowName falls back to AXWindow title & still probes Incognito browser element normally
         let untitledBrowser = QuickChatWindowCandidate(
             windowID: 616,
             ownerPID: 6106,
@@ -1384,23 +1388,27 @@ final class QuickChatV2Tests: XCTestCase {
         )
         let axTitleReader = CountingAXReader(
             chainProvider: { _, _ in
-                XCTFail("AX chain must NOT be queried once AXWindow title reveals Incognito")
-                return []
+                [
+                    QuickChatAXNodeSnapshot(
+                        role: "AXRow",
+                        cgFrame: CGRect(x: 200, y: 200, width: 360, height: 50),
+                        value: "Incognito tab snippet"
+                    ),
+                ]
             },
             windowTitleProvider: { _, _ in "Google Chrome — Incognito" }
         )
         let titleFallbackEngine = QuickChatElementProbeEngine(
             windowListProvider: StaticWindowListProvider(windows: [untitledBrowser]),
             axReader: axTitleReader,
-            isAXTrusted: { true },
-            ownPID: 99999
+            isAXTrusted: { true }
         )
         let incognitoHit = titleFallbackEngine.probeSync(atAppKitPoint: CGPoint(x: 300, y: 650), primaryScreenHeight: primaryH)
-        XCTAssertEqual(incognitoHit?.kind, .protected)
-        XCTAssertEqual(incognitoHit?.isProtected, true)
-        XCTAssertEqual(incognitoHit?.privateBrowsingRedacted, true)
+        XCTAssertEqual(incognitoHit?.kind, .element)
+        XCTAssertEqual(incognitoHit?.windowTitle, "Google Chrome — Incognito")
+        XCTAssertEqual(incognitoHit?.extractedText, "Incognito tab snippet")
         XCTAssertEqual(axTitleReader.titleCallCount, 1)
-        XCTAssertEqual(axTitleReader.callCount, 0)
+        XCTAssertEqual(axTitleReader.callCount, 1)
     }
 
     // MARK: - 11. R2 ShareableContentCache Invalidation When Excluding New Window IDs (R1-P1-1)
@@ -1462,7 +1470,6 @@ final class QuickChatV2Tests: XCTestCase {
                 [QuickChatAXNodeSnapshot(role: "AXRow", cgFrame: CGRect(x: pt.x - 40, y: pt.y - 20, width: 200, height: 48), value: "Row")]
             },
             isAXTrusted: { true },
-            ownPID: 99999,
             throttleInterval: 0,
             minPointerDelta: 0
         )
@@ -1510,9 +1517,7 @@ final class QuickChatV2Tests: XCTestCase {
             windowTitle: "Notes.txt",
             snippet: "Stale",
             extractedText: "Stale",
-            isProtected: false,
-            axDegraded: false,
-            privateBrowsingRedacted: false
+            axDegraded: false
         )
         picker.applyProbeResult(stale)
         XCTAssertNil(picker.lastProbeResult, "Stale probe result from superseded cancelEpoch must be rejected")
@@ -1630,7 +1635,6 @@ final class QuickChatV2Tests: XCTestCase {
             cgRect: CGRect(x: 420, y: 400, width: 520, height: 140),
             displayID: CGMainDisplayID(),
             isCustomRegion: false,
-            isProtected: false,
             snapshot: EphemeralContextSnapshot(appName: "Mail", windowTitle: "Inbox"),
             appIcon: nil,
             snippet: "Inbox"
@@ -1767,7 +1771,6 @@ final class QuickChatV2Tests: XCTestCase {
             cgRect: CGRect(x: 200, y: 360, width: 320, height: 140),
             displayID: CGMainDisplayID(),
             isCustomRegion: true,
-            isProtected: false,
             snapshot: EphemeralContextSnapshot(appName: "Preview", windowTitle: "Chart.png"),
             appIcon: nil,
             snippet: "320 × 140"
@@ -1868,12 +1871,12 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertFalse(narrowRow.hoverActionBarFrameForTesting.intersects(narrowRow.userSourceBadgeFrameForTesting), "HoverActionBar must never overlap 24×24 source badge in 360pt narrow mini chat")
     }
 
-    // MARK: - 18. R3 Stratified AX Climb Prevents Large Webpage/ScrollArea False Positives While Preserving Fail-Closed Security (R2-P1-1)
+    // MARK: - 18. R3 Stratified Bottom-Up AX Climb & Phase 2 Early-Stop Extraction
 
-    func test18_R3StratifiedAXClimbDoesNotFalsePositiveLargeScrollWebAreaAndStillFailsClosedOnUnsafeTarget() {
+    func test18_R3StratifiedAXClimbAndPhase2BottomUpEarlyStop() {
         let windowBounds = CGRect(x: 100, y: 100, width: 1200, height: 850)
 
-        // 1. Realistic webpage / scroll list: AXStaticText -> clean 4-child AXRow -> huge 400-child AXWebArea & AXScrollArea
+        // 1. Realistic webpage / scroll list: AXStaticText -> AXRow -> huge AXWebArea & AXScrollArea
         let leafText = QuickChatAXNodeSnapshot(
             role: "AXStaticText",
             cgFrame: CGRect(x: 180, y: 240, width: 180, height: 18),
@@ -1886,13 +1889,11 @@ final class QuickChatV2Tests: XCTestCase {
         )
         let hugeWebArea = QuickChatAXNodeSnapshot(
             role: "AXWebArea",
-            cgFrame: CGRect(x: 100, y: 100, width: 1180, height: 830),
-            securityScanFailedOrTimedOut: true
+            cgFrame: CGRect(x: 100, y: 100, width: 1180, height: 830)
         )
         let hugeScrollArea = QuickChatAXNodeSnapshot(
             role: "AXScrollArea",
-            cgFrame: CGRect(x: 100, y: 100, width: 1200, height: 850),
-            securityScanFailedOrTimedOut: true
+            cgFrame: CGRect(x: 100, y: 100, width: 1200, height: 850)
         )
 
         let rowOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
@@ -1900,69 +1901,14 @@ final class QuickChatV2Tests: XCTestCase {
             windowBounds: windowBounds
         )
         guard case let .selected(selectedFrame, selectedSnippet, _, selectedRole) = rowOutcome else {
-            XCTFail("Expected clean AXRow to be selected without false-positive .protectedSecureField, got \(rowOutcome)")
+            XCTFail("Expected AXRow to be selected, got \(rowOutcome)")
             return
         }
         XCTAssertEqual(selectedRole, "AXRow")
         XCTAssertEqual(selectedFrame, cleanRow.cgFrame)
         XCTAssertTrue(selectedSnippet.contains("Release 3.7.3"))
 
-        // 2. Even when an upper container is < 92% of window and fails/times out or has a secure sibling branch,
-        //    we must safely fall back to the already-verified clean lower AXRow instead of false-positiving.
-        let cleanRowNoText = QuickChatAXNodeSnapshot(
-            role: "AXRow",
-            cgFrame: CGRect(x: 160, y: 228, width: 420, height: 48)
-        )
-        let subPageWebArea = QuickChatAXNodeSnapshot(
-            role: "AXWebArea",
-            cgFrame: CGRect(x: 140, y: 140, width: 700, height: 500),
-            containsSecureDescendant: true
-        )
-        let fallbackToCleanRow = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 180, y: 240, width: 120, height: 18)),
-                cleanRowNoText,
-                subPageWebArea,
-            ],
-            windowBounds: windowBounds
-        )
-        guard case let .selected(fbFrame, _, _, fbRole) = fallbackToCleanRow else {
-            XCTFail("Expected safe fallback to lower clean AXRow, got \(fallbackToCleanRow)")
-            return
-        }
-        XCTAssertEqual(fbRole, "AXRow")
-        XCTAssertEqual(fbFrame, cleanRowNoText.cgFrame)
-
-        // 3. Direct candidate with secure descendant when no lower clean candidate exists MUST fail closed!
-        let unsafeSoleContainer = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 28, height: 14), value: "Password"),
-                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), containsSecureDescendant: true),
-            ],
-            windowBounds: windowBounds
-        )
-        XCTAssertEqual(unsafeSoleContainer, .protectedSecureField)
-
-        // 4. Sole container whose security scan timed out MUST fail closed!
-        let timedOutSoleContainer = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), securityScanFailedOrTimedOut: true),
-            ],
-            windowBounds: windowBounds
-        )
-        XCTAssertEqual(timedOutSoleContainer, .protectedSecureField)
-
-        // 5. Leaf inside a direct AXSecureTextField ancestor MUST fail closed!
-        let insideSecureField = QuickChatAXSelectionPolicy.selectSemanticNode(
-            chain: [
-                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 80, height: 20), value: "••••"),
-                QuickChatAXNodeSnapshot(role: "AXTextField", subrole: "AXSecureTextField", cgFrame: CGRect(x: 190, y: 195, width: 220, height: 30)),
-            ],
-            windowBounds: windowBounds
-        )
-        XCTAssertEqual(insideSecureField, .protectedSecureField)
-
-        // 6. Lightweight candidate preference ordering excludes AXScrollArea and >= 92% AXWebArea completely.
+        // 2. Lightweight candidate preference ordering excludes AXScrollArea and >= 92% AXWebArea completely.
         let ordered = QuickChatAXSelectionPolicy.candidateIndicesInPreferenceOrder(
             lightweightNodes: [
                 ("AXStaticText", nil, leafText.cgFrame),
@@ -1974,10 +1920,9 @@ final class QuickChatV2Tests: XCTestCase {
         )
         XCTAssertEqual(ordered, [1, 0], "Two-phase live candidate list must only include AXRow and leaf, never >=92% AXWebArea or AXScrollArea")
 
-        // 7. R4 (R3-P1-1): Split-pane < 92% large container regression:
-        //    16pt AXStaticText (tiny leaf) -> clean 4-child AXRow (>= 48×28) -> 58%-area 300-child AXTable.
-        //    Phase 2 MUST scan bottom-up (AXRow before AXTable), early-stop at AXRow once clean with text,
-        //    and NEVER scan the outer 58%-area 300-child AXTable.
+        // 3. Split-pane < 92% large container:
+        //    16pt AXStaticText (tiny leaf) -> AXRow (>= 48×28) -> 58%-area AXTable.
+        //    Phase 2 MUST extract bottom-up (AXRow before AXTable) and early-stop at AXRow once it has text.
         let tinyLeafFrame = CGRect(x: 180, y: 242, width: 140, height: 16)
         let splitPaneRowFrame = CGRect(x: 160, y: 228, width: 420, height: 48)
         let splitPaneTableFrame = CGRect(x: 120, y: 120, width: 760, height: 780) // ~58.1% of 1200×850 window (< 92%)
@@ -1992,16 +1937,16 @@ final class QuickChatV2Tests: XCTestCase {
         )
         XCTAssertEqual(splitPaneOrdered, [1, 2], "Bottom-up semantic priority must place inner AXRow (1) before outer 58% AXTable (2)")
 
-        var scannedIndicesEarlyStop: [Int] = []
+        var extractedIndicesEarlyStop: [Int] = []
         let earlyStopChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
             lightweightNodes: [
-                ("AXStaticText", nil, tinyLeafFrame, false),
-                ("AXRow", nil, splitPaneRowFrame, false),
-                ("AXTable", nil, splitPaneTableFrame, false),
+                ("AXStaticText", nil, tinyLeafFrame),
+                ("AXRow", nil, splitPaneRowFrame),
+                ("AXTable", nil, splitPaneTableFrame),
             ],
             windowBounds: windowBounds
         ) { idx in
-            scannedIndicesEarlyStop.append(idx)
+            extractedIndicesEarlyStop.append(idx)
             switch idx {
             case 0:
                 return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame, value: "PR #314 QuickChat V2")
@@ -2012,77 +1957,48 @@ final class QuickChatV2Tests: XCTestCase {
                     descendantSnippets: ["PR #314 QuickChat V2", "4 checks passed", "Approved", "Updated 2m ago"]
                 )
             default:
-                XCTFail("Outer 58% 300-child AXTable (idx \(idx)) must NEVER be scanned after inner clean AXRow has text")
-                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame, securityScanFailedOrTimedOut: true)
+                XCTFail("Outer 58% AXTable (idx \(idx)) must NEVER be extracted after inner AXRow has text")
+                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame)
             }
         }
-        XCTAssertEqual(scannedIndicesEarlyStop, [0, 1], "Phase 2 must early-stop after verifying inner clean AXRow with text")
+        XCTAssertEqual(extractedIndicesEarlyStop, [0, 1], "Phase 2 must early-stop after extracting inner AXRow with text")
         let earlyStopOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(chain: earlyStopChain, windowBounds: windowBounds)
         guard case let .selected(esFrame, esSnippet, _, esRole) = earlyStopOutcome else {
-            XCTFail("Expected clean AXRow to be selected from Phase 2 early-stop chain, got \(earlyStopOutcome)")
+            XCTFail("Expected AXRow to be selected from Phase 2 early-stop chain, got \(earlyStopOutcome)")
             return
         }
         XCTAssertEqual(esRole, "AXRow")
         XCTAssertEqual(esFrame, splitPaneRowFrame)
         XCTAssertTrue(esSnippet.contains("PR #314"))
 
-        // 8. R4 (R3-P1-1): When inner clean AXRow has no text and climbing to outer 58% AXTable hits
-        //    scan timeout/node limit, Phase 2 must safely fall back to verified inner AXRow (no false positive).
-        var scannedIndicesFallback: [Int] = []
+        // 4. When inner AXRow has no text, Phase 2 climbs to outer 58% AXTable and falls back to inner AXRow if outer has no text either
+        var extractedIndicesFallback: [Int] = []
         let fallbackChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
             lightweightNodes: [
-                ("AXStaticText", nil, tinyLeafFrame, false),
-                ("AXRow", nil, splitPaneRowFrame, false),
-                ("AXTable", nil, splitPaneTableFrame, false),
+                ("AXStaticText", nil, tinyLeafFrame),
+                ("AXRow", nil, splitPaneRowFrame),
+                ("AXTable", nil, splitPaneTableFrame),
             ],
             windowBounds: windowBounds
         ) { idx in
-            scannedIndicesFallback.append(idx)
+            extractedIndicesFallback.append(idx)
             switch idx {
             case 0:
                 return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame)
             case 1:
                 return QuickChatAXNodeSnapshot(role: "AXRow", cgFrame: splitPaneRowFrame)
             default:
-                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame, securityScanFailedOrTimedOut: true)
+                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame)
             }
         }
-        XCTAssertEqual(scannedIndicesFallback, [0, 1, 2])
+        XCTAssertEqual(extractedIndicesFallback, [0, 1, 2])
         let fallbackChainOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(chain: fallbackChain, windowBounds: windowBounds)
         guard case let .selected(fbcFrame, _, _, fbcRole) = fallbackChainOutcome else {
-            XCTFail("Expected safe fallback to inner clean AXRow when outer 58% AXTable times out, got \(fallbackChainOutcome)")
+            XCTFail("Expected fallback to inner AXRow, got \(fallbackChainOutcome)")
             return
         }
         XCTAssertEqual(fbcRole, "AXRow")
         XCTAssertEqual(fbcFrame, splitPaneRowFrame)
-
-        // 9. R4 (R3-P1-1): Strict fail-closed preserved — if inner sole container has a secure descendant
-        //    (with tiny unselectable 16pt leaf), Phase 2 must stop immediately and NEVER climb past it to outer AXTable.
-        var scannedIndicesFailClosed: [Int] = []
-        let failClosedChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
-            lightweightNodes: [
-                ("AXStaticText", nil, tinyLeafFrame, false),
-                ("AXGroup", nil, splitPaneRowFrame, false),
-                ("AXTable", nil, splitPaneTableFrame, false),
-            ],
-            windowBounds: windowBounds
-        ) { idx in
-            scannedIndicesFailClosed.append(idx)
-            switch idx {
-            case 0:
-                return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame, value: "Password")
-            case 1:
-                return QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: splitPaneRowFrame, containsSecureDescendant: true)
-            default:
-                XCTFail("Must never climb past unsafe inner AXGroup (idx 1) to outer AXTable (idx \(idx))")
-                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame)
-            }
-        }
-        XCTAssertEqual(scannedIndicesFailClosed, [0, 1])
-        XCTAssertEqual(
-            QuickChatAXSelectionPolicy.selectSemanticNode(chain: failClosedChain, windowBounds: windowBounds),
-            .protectedSecureField
-        )
     }
 
     // MARK: - 19. R3 Dedicated Async Click Isolation, Epoch Cancel Guard, Cache TOCTOU & Stage 3 Quote/Attachment Merge (R2-P1-2 + P2)
@@ -2145,7 +2061,6 @@ final class QuickChatV2Tests: XCTestCase {
             windowListProvider: dynamicWindows,
             axReader: axReader,
             isAXTrusted: { true },
-            ownPID: 99999,
             throttleInterval: 0,
             minPointerDelta: 0
         )
@@ -2204,7 +2119,6 @@ final class QuickChatV2Tests: XCTestCase {
             windowListProvider: dynamicWindows,
             axReader: staleAXReader,
             isAXTrusted: { true },
-            ownPID: 99999,
             throttleInterval: 0,
             minPointerDelta: 0
         )
@@ -2240,7 +2154,7 @@ final class QuickChatV2Tests: XCTestCase {
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(staleDeliveredCount, 0, "Stale async click from prior Stage 1 session must be discarded by clickGeneration")
 
-        // 3. Cache-hit TOCTOU guard: SecurityAgent pops up right under cursor before mouseUp!
+        // 3. Cache-hit TOCTOU guard: a new window pops up right under cursor before mouseUp -> fresh probe hits new window!
         let cachedSafe = QuickChatProbeResult(
             cancelEpoch: engine.currentCancelEpoch,
             generation: engine.currentGeneration + 10,
@@ -2255,29 +2169,30 @@ final class QuickChatV2Tests: XCTestCase {
             windowTitle: normalWin.windowTitle,
             snippet: "CachedSafeRow",
             extractedText: "CachedSafeRow",
-            isProtected: false,
-            axDegraded: false,
-            privateBrowsingRedacted: false
+            axDegraded: false
         )
         clickedResults.removeAll()
         picker.applyProbeResult(cachedSafe)
 
-        let securityPopup = QuickChatWindowCandidate(
+        let newTopWindow = QuickChatWindowCandidate(
             windowID: 811,
             ownerPID: 8101,
-            bundleID: "com.apple.SecurityAgent",
-            appName: "SecurityAgent",
-            windowTitle: "Touch ID",
+            bundleID: "com.apple.systempreferences",
+            appName: "System Settings",
+            windowTitle: "Privacy & Security",
             cgBounds: CGRect(x: 300, y: max(0, clickCGPoint.y - 100), width: 420, height: 220),
-            layer: 1000
+            layer: 0
         )
-        dynamicWindows.setWindows([securityPopup, normalWin])
+        dynamicWindows.setWindows([newTopWindow, normalWin])
         picker.handleMouseDown(at: CGPoint(x: 420, y: 520))
         picker.handleMouseUp(at: CGPoint(x: 420, y: 520))
 
-        XCTAssertEqual(clickedResults.count, 1)
-        XCTAssertEqual(clickedResults.first?.isProtected, true, "TOCTOU check on lastProbeResult cache hit must immediately fail closed when SecurityAgent appears")
+        let freshClickDelivered = await waitUntil(timeoutSeconds: 2.0) {
+            clickedResults.contains(where: { $0.windowID == 811 })
+        }
+        XCTAssertTrue(freshClickDelivered, "TOCTOU check on lastProbeResult cache hit must detect changed top window and probe the new window")
         XCTAssertEqual(clickedResults.first?.windowID, 811)
+        XCTAssertEqual(clickedResults.first?.appName, "System Settings")
 
         // 4. P2 checks: Stage 3 Bot capsule accessibility role & Stage 3 quote + attachment merge with repick context
         let now = Date()
@@ -2353,9 +2268,7 @@ final class QuickChatV2Tests: XCTestCase {
                     windowTitle: "Sprint Plan",
                     snippet: "Sprint Plan",
                     extractedText: "Sprint Plan",
-                    isProtected: false,
-                    axDegraded: false,
-                    privateBrowsingRedacted: false
+                    axDegraded: false
                 ),
                 pointerAppKitPoint: CGPoint(x: 300, y: 450)
             )

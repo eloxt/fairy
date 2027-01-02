@@ -6596,57 +6596,6 @@
         }
       }
     },
-    "quickchat.v2.picker.protected_marquee": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Protected window in selection — screenshot disabled"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选区包含受保护窗口 — 已禁用截屏"
-          }
-        }
-      }
-    },
-    "quickchat.v2.picker.protected_target": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Protected app — content not read"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受保护应用 — 不读取内容"
-          }
-        }
-      }
-    },
-    "quickchat.v2.picker.protected_window": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Protected Window"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受保护窗口"
-          }
-        }
-      }
-    },
     "quickchat.v2.picker.screen_region": {
       "extractionState": "manual",
       "localizations": {
