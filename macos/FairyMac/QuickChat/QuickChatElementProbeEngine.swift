@@ -677,10 +677,30 @@ public protocol QuickChatAXElementAtPositionReading: Sendable {
         maxDepth: Int
     ) -> [QuickChatAXNodeSnapshot]
 
+    /// Target-window-aware probe variant passing `windowID` and `primaryScreenHeight` so same-process
+    /// windows are probed directly via in-process AppKit Accessibility without Mach IPC or hitting overlays.
+    func readElementChain(
+        pid: pid_t,
+        windowID: CGWindowID,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        primaryScreenHeight: CGFloat,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot]
+
     /// Fallback window title read via AX when Screen Recording permission is absent and
     /// `kCGWindowName` is empty.
     func readWindowTitle(
         pid: pid_t,
+        cgBounds: CGRect,
+        timeout: Float
+    ) -> String?
+
+    /// Target-window-aware title fallback allowing same-process windows to read `NSWindow.title` directly.
+    func readWindowTitle(
+        pid: pid_t,
+        windowID: CGWindowID,
         cgBounds: CGRect,
         timeout: Float
     ) -> String?
@@ -697,12 +717,39 @@ public extension QuickChatAXElementAtPositionReading {
         readElementChain(pid: pid, cgPoint: cgPoint, timeout: timeout, maxDepth: maxDepth)
     }
 
+    func readElementChain(
+        pid: pid_t,
+        windowID: CGWindowID,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        primaryScreenHeight: CGFloat,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
+        readElementChain(
+            pid: pid,
+            cgPoint: cgPoint,
+            windowBounds: windowBounds,
+            timeout: timeout,
+            maxDepth: maxDepth
+        )
+    }
+
     func readWindowTitle(
         pid: pid_t,
         cgBounds: CGRect,
         timeout: Float
     ) -> String? {
         nil
+    }
+
+    func readWindowTitle(
+        pid: pid_t,
+        windowID: CGWindowID,
+        cgBounds: CGRect,
+        timeout: Float
+    ) -> String? {
+        readWindowTitle(pid: pid, cgBounds: cgBounds, timeout: timeout)
     }
 }
 
@@ -836,7 +883,56 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         timeout: Float,
         maxDepth: Int
     ) -> [QuickChatAXNodeSnapshot] {
+        // Defense-in-depth: never initiate cross-process AX Mach IPC against our own PID.
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return [] }
+        return readExternalProcessElementChain(
+            pid: pid,
+            cgPoint: cgPoint,
+            windowBounds: windowBounds,
+            timeout: timeout,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readElementChain(
+        pid: pid_t,
+        windowID: CGWindowID,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        primaryScreenHeight: CGFloat,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
         guard pid > 0 else { return [] }
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            guard windowID != 0 else { return [] }
+            return readInProcessElementChain(
+                windowID: windowID,
+                cgPoint: cgPoint,
+                windowBounds: windowBounds,
+                primaryScreenHeight: primaryScreenHeight,
+                timeout: timeout,
+                maxDepth: maxDepth
+            )
+        }
+        return readExternalProcessElementChain(
+            pid: pid,
+            cgPoint: cgPoint,
+            windowBounds: windowBounds,
+            timeout: timeout,
+            maxDepth: maxDepth
+        )
+    }
+
+    private func readExternalProcessElementChain(
+        pid: pid_t,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
+        // Hard guard: never execute AXUIElementCreateApplication Mach IPC on our own process.
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return [] }
         let deadline = SCKWatch.monotonicNow() + Self.defaultTotalDeadlineSeconds
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, remainingTimeout(base: timeout, deadline: deadline))
@@ -930,7 +1026,31 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         cgBounds: CGRect,
         timeout: Float
     ) -> String? {
+        // Defense-in-depth: never initiate cross-process AX Mach IPC against our own PID.
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return readExternalProcessWindowTitle(pid: pid, cgBounds: cgBounds, timeout: timeout)
+    }
+
+    public func readWindowTitle(
+        pid: pid_t,
+        windowID: CGWindowID,
+        cgBounds: CGRect,
+        timeout: Float
+    ) -> String? {
         guard pid > 0 else { return nil }
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            guard windowID != 0 else { return nil }
+            return readInProcessWindowTitle(windowID: windowID, timeout: timeout)
+        }
+        return readExternalProcessWindowTitle(pid: pid, cgBounds: cgBounds, timeout: timeout)
+    }
+
+    private func readExternalProcessWindowTitle(
+        pid: pid_t,
+        cgBounds: CGRect,
+        timeout: Float
+    ) -> String? {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
         let deadline = SCKWatch.monotonicNow() + Self.defaultWindowTitleDeadlineSeconds
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, remainingTimeout(base: timeout, deadline: deadline))
@@ -1077,6 +1197,328 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             }
         }
         return nil
+    }
+
+    // MARK: - Same-Process Zero-IPC Direct NSWindow Probing
+
+    private func runOnMainThreadWithDeadline<T: Sendable>(
+        deadline: TimeInterval,
+        fallback: T,
+        _ body: @escaping @MainActor @Sendable () -> T
+    ) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                body()
+            }
+        }
+        let remaining = deadline - SCKWatch.monotonicNow()
+        guard remaining > 0.002 else { return fallback }
+
+        let resultBox = OSAllocatedUnfairLock<T?>(initialState: nil)
+        let semaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            let value = MainActor.assumeIsolated {
+                body()
+            }
+            resultBox.withLock { $0 = value }
+            semaphore.signal()
+        }
+        let waited = semaphore.wait(timeout: .now() + remaining)
+        guard waited == .success else { return fallback }
+        return resultBox.withLock { $0 } ?? fallback
+    }
+
+    private func readInProcessWindowTitle(
+        windowID: CGWindowID,
+        timeout: Float
+    ) -> String? {
+        let budget = min(Self.defaultWindowTitleDeadlineSeconds, TimeInterval(max(0.005, timeout)))
+        let deadline = SCKWatch.monotonicNow() + budget
+        return runOnMainThreadWithDeadline(deadline: deadline, fallback: nil) {
+            guard let targetWindow = NSApp?.window(withWindowNumber: Int(windowID)) else {
+                return nil
+            }
+            if targetWindow is QuickChatPickerOverlayPanel {
+                return nil
+            }
+            let title = targetWindow.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? nil : title
+        }
+    }
+
+    private func readInProcessElementChain(
+        windowID: CGWindowID,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        primaryScreenHeight: CGFloat,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
+        let budget = min(Self.defaultTotalDeadlineSeconds, max(0.020, TimeInterval(timeout) * 2.0))
+        let deadline = SCKWatch.monotonicNow() + budget
+        return runOnMainThreadWithDeadline(deadline: deadline, fallback: []) {
+            Self.probeInProcessWindowMainActor(
+                windowID: windowID,
+                cgPoint: cgPoint,
+                windowBounds: windowBounds,
+                primaryScreenHeight: primaryScreenHeight,
+                deadline: deadline,
+                maxDepth: maxDepth
+            )
+        }
+    }
+
+    @MainActor
+    private static func probeInProcessWindowMainActor(
+        windowID: CGWindowID,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        primaryScreenHeight: CGFloat,
+        deadline: TimeInterval,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
+        guard let targetWindow = NSApp?.window(withWindowNumber: Int(windowID)) else {
+            return []
+        }
+        if targetWindow is QuickChatPickerOverlayPanel {
+            return []
+        }
+
+        let effectivePrimaryH = primaryScreenHeight > 0
+            ? primaryScreenHeight
+            : QuickChatCoordinateSpace.primaryScreenHeight()
+        let effectiveWindowBounds = windowBounds.isEmpty
+            ? QuickChatCoordinateSpace.appKitToCG(rect: targetWindow.frame, primaryHeight: effectivePrimaryH)
+            : windowBounds
+        let windowArea = effectiveWindowBounds.isEmpty
+            ? 0
+            : max(1, effectiveWindowBounds.width * effectiveWindowBounds.height)
+
+        let appKitPoint = QuickChatCoordinateSpace.cgToAppKit(point: cgPoint, primaryHeight: effectivePrimaryH)
+        guard let hitObj = targetWindow.accessibilityHitTest(appKitPoint) as AnyObject? else {
+            return []
+        }
+
+        struct LightweightInProcessNode {
+            let object: AnyObject
+            let role: String
+            let subrole: String?
+            let cgFrame: CGRect
+        }
+
+        // Phase 1: Lightweight climb along AppKit accessibilityParent() chain (up to maxDepth,
+        // stopping early at stopClimbingRoles or >= 92% window area).
+        var rawChain: [LightweightInProcessNode] = []
+        rawChain.reserveCapacity(maxDepth + 1)
+        var visitedIDs: Set<ObjectIdentifier> = []
+
+        var current: AnyObject? = hitObj
+        var depth = 0
+        while let obj = current, depth <= maxDepth {
+            if SCKWatch.monotonicNow() >= deadline {
+                break
+            }
+            let objID = ObjectIdentifier(obj)
+            guard !visitedIDs.contains(objID) else { break }
+            visitedIDs.insert(objID)
+
+            let role = inProcessAccessibilityRole(obj)
+            let subrole = inProcessAccessibilitySubrole(obj)
+            let frame = inProcessCGFrame(obj, primaryScreenHeight: effectivePrimaryH)
+
+            rawChain.append(
+                LightweightInProcessNode(
+                    object: obj,
+                    role: role,
+                    subrole: subrole,
+                    cgFrame: frame
+                )
+            )
+
+            if QuickChatAXSelectionPolicy.stopClimbingRoles.contains(role) {
+                break
+            }
+            if windowArea > 0 {
+                let clipped = frame.standardized.intersection(effectiveWindowBounds)
+                if !clipped.isNull,
+                   (clipped.width * clipped.height) / windowArea >= QuickChatAXSelectionPolicy.maxWindowAreaRatio
+                {
+                    break
+                }
+            }
+
+            current = inProcessAccessibilityParent(obj)
+            depth += 1
+        }
+
+        guard !rawChain.isEmpty else { return [] }
+
+        // Phase 2: Bottom-up targeted text extraction with deadline & node budget.
+        let lightweightMeta = rawChain.map { ($0.role, $0.subrole, $0.cgFrame) }
+        return QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
+            lightweightNodes: lightweightMeta,
+            windowBounds: effectiveWindowBounds
+        ) { idx in
+            let node = rawChain[idx]
+            if SCKWatch.monotonicNow() >= deadline {
+                return QuickChatAXNodeSnapshot(role: node.role, subrole: node.subrole, cgFrame: node.cgFrame)
+            }
+            let title = inProcessAccessibilityTitle(node.object)
+            let value = inProcessAccessibilityValueString(node.object)
+            let desc = inProcessAccessibilityLabel(node.object)
+
+            var descendants: [String] = []
+            if node.role != "AXStaticText" && node.role != "AXImage" && node.role != "AXWindow" && node.role != "AXApplication",
+               SCKWatch.monotonicNow() < deadline
+            {
+                descendants = collectInProcessDescendantSnippets(
+                    from: node.object,
+                    deadline: deadline,
+                    maxSnippetItems: 6,
+                    maxNodes: Self.maxDescendantSnippetNodes
+                )
+            }
+
+            return QuickChatAXNodeSnapshot(
+                role: node.role,
+                subrole: node.subrole,
+                cgFrame: node.cgFrame,
+                title: title,
+                value: value,
+                descriptionText: desc,
+                descendantSnippets: descendants
+            )
+        }
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityRole(_ obj: AnyObject) -> String {
+        if let proto = obj as? NSAccessibilityProtocol, let role = proto.accessibilityRole() {
+            return role.rawValue
+        }
+        return ""
+    }
+
+    @MainActor
+    private static func inProcessAccessibilitySubrole(_ obj: AnyObject) -> String? {
+        guard let proto = obj as? NSAccessibilityProtocol, let subrole = proto.accessibilitySubrole() else {
+            return nil
+        }
+        let raw = subrole.rawValue
+        return raw.isEmpty ? nil : raw
+    }
+
+    @MainActor
+    private static func inProcessCGFrame(_ obj: AnyObject, primaryScreenHeight: CGFloat) -> CGRect {
+        let appKitRect: CGRect
+        if let el = obj as? NSAccessibilityElementProtocol {
+            appKitRect = el.accessibilityFrame()
+        } else if let proto = obj as? NSAccessibilityProtocol {
+            appKitRect = proto.accessibilityFrame()
+        } else {
+            return .zero
+        }
+        guard appKitRect.width > 0, appKitRect.height > 0 else { return .zero }
+        return QuickChatCoordinateSpace.appKitToCG(rect: appKitRect, primaryHeight: primaryScreenHeight)
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityParent(_ obj: AnyObject) -> AnyObject? {
+        if let el = obj as? NSAccessibilityElementProtocol {
+            return el.accessibilityParent() as AnyObject?
+        }
+        if let proto = obj as? NSAccessibilityProtocol, let parent = proto.accessibilityParent() {
+            return parent as AnyObject?
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityTitle(_ obj: AnyObject) -> String {
+        guard let proto = obj as? NSAccessibilityProtocol, let title = proto.accessibilityTitle() else {
+            return ""
+        }
+        return title
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityLabel(_ obj: AnyObject) -> String {
+        guard let proto = obj as? NSAccessibilityProtocol, let label = proto.accessibilityLabel() else {
+            return ""
+        }
+        return label
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityValueString(_ obj: AnyObject) -> String {
+        guard let proto = obj as? NSAccessibilityProtocol, let raw = proto.accessibilityValue() else {
+            return ""
+        }
+        if let str = raw as? String {
+            return str
+        }
+        if let attr = raw as? NSAttributedString {
+            return attr.string
+        }
+        return ""
+    }
+
+    @MainActor
+    private static func collectInProcessDescendantSnippets(
+        from root: AnyObject,
+        deadline: TimeInterval,
+        maxSnippetItems: Int,
+        maxNodes: Int
+    ) -> [String] {
+        var snippets: [String] = []
+        var queue: [AnyObject] = [root]
+        var cursor = 0
+        var visited = 0
+        var seen: Set<ObjectIdentifier> = [ObjectIdentifier(root)]
+
+        while cursor < queue.count, snippets.count < maxSnippetItems {
+            if SCKWatch.monotonicNow() >= deadline || visited >= maxNodes {
+                break
+            }
+            let current = queue[cursor]
+            cursor += 1
+            visited += 1
+
+            guard let proto = current as? NSAccessibilityProtocol,
+                  let children = proto.accessibilityChildren()
+            else {
+                continue
+            }
+
+            for childAny in children {
+                if SCKWatch.monotonicNow() >= deadline || snippets.count >= maxSnippetItems {
+                    break
+                }
+                let child = childAny as AnyObject
+                let childID = ObjectIdentifier(child)
+                guard !seen.contains(childID) else { continue }
+                seen.insert(childID)
+
+                let role = inProcessAccessibilityRole(child)
+                if role == "AXStaticText" || role == "AXTextField" || role == "AXTextArea" || role == "AXButton" {
+                    let val = inProcessAccessibilityValueString(child).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = inProcessAccessibilityTitle(child).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = inProcessAccessibilityLabel(child).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty {
+                        snippets.append(val)
+                    } else if !title.isEmpty {
+                        snippets.append(title)
+                    } else if !label.isEmpty {
+                        snippets.append(label)
+                    }
+                }
+
+                if role != "AXStaticText" && role != "AXImage" && queue.count < maxNodes {
+                    queue.append(child)
+                }
+            }
+        }
+        return snippets
     }
 
     /// Bounded best-effort BFS text snippet collection respecting wall-clock deadline and node budget.
@@ -1369,6 +1811,7 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
         if effectiveWindowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, axTrusted {
             if let axTitle = axReader.readWindowTitle(
                 pid: hitWindow.ownerPID,
+                windowID: hitWindow.windowID,
                 cgBounds: hitWindow.cgBounds,
                 timeout: axTimeoutSeconds
             ) {
@@ -1398,11 +1841,13 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
             )
         }
 
-        // Probe target application's AX hierarchy directly (bypasses QuickChat's own overlay panel).
+        // Probe target application's AX hierarchy (external apps via AX IPC, own-process windows via direct NSWindow AX).
         let chain = axReader.readElementChain(
             pid: hitWindow.ownerPID,
+            windowID: hitWindow.windowID,
             cgPoint: cgPoint,
             windowBounds: hitWindow.cgBounds,
+            primaryScreenHeight: primaryScreenHeight,
             timeout: axTimeoutSeconds,
             maxDepth: QuickChatAXSelectionPolicy.maxClimbDepth
         )

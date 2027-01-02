@@ -68,11 +68,8 @@ public protocol AXProbeSession: AnyObject {
         deadline: TimeInterval,
         now: @Sendable () -> TimeInterval
     ) -> String?
-    /// Atomically captures the focused `AXUIElement` handle once for subsequent role,
-    /// subrole, and selection reads on that exact same element.
+    /// Atomically captures the focused `AXUIElement` handle once for subsequent selection reads.
     func acquireFocusedElement(timeout: Float) -> Bool
-    func readFocusedRole(timeout: Float) -> AXStringReadResult
-    func readFocusedSubrole(timeout: Float) -> AXStringReadResult
     func readFocusedSelectedText(timeout: Float) -> String?
 }
 
@@ -161,18 +158,6 @@ private final class LiveAXProbeSession: AXProbeSession {
         }
         focusedElement = element
         return true
-    }
-
-    func readFocusedRole(timeout: Float) -> AXStringReadResult {
-        guard let focusedElement else { return .failed(AXError.invalidUIElement.rawValue) }
-        AXUIElementSetMessagingTimeout(focusedElement, timeout)
-        return copyStringAttribute(focusedElement, attribute: kAXRoleAttribute)
-    }
-
-    func readFocusedSubrole(timeout: Float) -> AXStringReadResult {
-        guard let focusedElement else { return .failed(AXError.invalidUIElement.rawValue) }
-        AXUIElementSetMessagingTimeout(focusedElement, timeout)
-        return copyStringAttribute(focusedElement, attribute: kAXSubroleAttribute)
     }
 
     func readFocusedSelectedText(timeout: Float) -> String? {

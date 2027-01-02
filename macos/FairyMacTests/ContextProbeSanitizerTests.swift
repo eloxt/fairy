@@ -233,8 +233,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             var titleCalls = 0
             var urlCalls = 0
             var acquireFocusedCalls = 0
-            var roleCalls = 0
-            var subroleCalls = 0
             var selectedTextCalls = 0
             var observedHopTimeouts: [Float] = []
         }
@@ -242,8 +240,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let windowTitle: String?
         let browserURL: String?
         let acquireFocusedSucceeds: Bool
-        let roleResult: AXStringReadResult
-        let subroleResult: AXStringReadResult
         let selectedText: String?
         let onEachHop: (@Sendable () -> Void)?
         let counters = OSAllocatedUnfairLock(initialState: Counters())
@@ -252,16 +248,12 @@ final class ContextProbeSanitizerTests: XCTestCase {
             windowTitle: String? = nil,
             browserURL: String? = nil,
             acquireFocusedSucceeds: Bool = true,
-            roleResult: AXStringReadResult = .value("AXTextArea"),
-            subroleResult: AXStringReadResult = .unsupportedOrNoValue,
             selectedText: String? = nil,
             onEachHop: (@Sendable () -> Void)? = nil
         ) {
             self.windowTitle = windowTitle
             self.browserURL = browserURL
             self.acquireFocusedSucceeds = acquireFocusedSucceeds
-            self.roleResult = roleResult
-            self.subroleResult = subroleResult
             self.selectedText = selectedText
             self.onEachHop = onEachHop
         }
@@ -300,24 +292,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             return acquireFocusedSucceeds
         }
 
-        func readFocusedRole(timeout: Float) -> AXStringReadResult {
-            counters.withLock {
-                $0.roleCalls += 1
-                $0.observedHopTimeouts.append(timeout)
-            }
-            onEachHop?()
-            return roleResult
-        }
-
-        func readFocusedSubrole(timeout: Float) -> AXStringReadResult {
-            counters.withLock {
-                $0.subroleCalls += 1
-                $0.observedHopTimeouts.append(timeout)
-            }
-            onEachHop?()
-            return subroleResult
-        }
-
         func readFocusedSelectedText(timeout: Float) -> String? {
             counters.withLock {
                 $0.selectedTextCalls += 1
@@ -344,8 +318,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             let session = MockAXSession(
                 windowTitle: title,
                 browserURL: nil,
-                roleResult: .value("AXTextField"),
-                subroleResult: .unsupportedOrNoValue,
                 selectedText: selection
             )
             let windowInfoCalled = OSAllocatedUnfairLock(initialState: false)
@@ -423,73 +395,67 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertEqual(counts.selectedTextCalls, 0)
     }
 
-    func testProbeReadsSelectionRegardlessOfSecureRoleSubroleOrRoleTimeouts() {
-        // Case 1: AXSecureTextField in subrole while role is generic AXTextField -> read normally
-        let subroleSecureSession = MockAXSession(
+    func testProbeReadsSelectionDirectlyWithoutRoleOrSubroleFiltering() {
+        // Case 1: Login/secure page reads focused selection directly without extra AXRole/AXSubrole IPC hops
+        let loginSession = MockAXSession(
             windowTitle: "Sign In",
             browserURL: "https://accounts.example.com/login",
-            roleResult: .value("AXTextField"),
-            subroleResult: .value("AXSecureTextField"),
             selectedText: "user-selected-field-text"
         )
-        let subroleService = ContextProbeService(
+        let loginService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.google.Chrome", appName: "Google Chrome", pid: 2002)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 88) },
-            axReader: MockAXReader(session: subroleSecureSession)
+            axReader: MockAXReader(session: loginSession)
         )
-        let subroleSnap = subroleService.captureFrontmostContext()
-        XCTAssertEqual(subroleSnap.selectedText, "user-selected-field-text")
-        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.acquireFocusedCalls }, 1)
-        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.selectedTextCalls }, 1)
+        let loginSnap = loginService.captureFrontmostContext()
+        XCTAssertEqual(loginSnap.selectedText, "user-selected-field-text")
+        XCTAssertEqual(loginSession.counters.withLock { $0.acquireFocusedCalls }, 1)
+        XCTAssertEqual(loginSession.counters.withLock { $0.selectedTextCalls }, 1)
 
-        // Case 2: AXRole error does not block reading focused selection
-        let roleTimeoutSession = MockAXSession(
+        // Case 2: Non-browser app skips URL lookup and reads focused selection directly
+        let editorSession = MockAXSession(
             windowTitle: "Sign In",
-            roleResult: .failed(AXError.cannotComplete.rawValue),
-            subroleResult: .unsupportedOrNoValue,
             selectedText: "selection-still-read"
         )
-        let roleTimeoutService = ContextProbeService(
+        let editorService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2003)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 89) },
-            axReader: MockAXReader(session: roleTimeoutSession)
+            axReader: MockAXReader(session: editorSession)
         )
-        let roleTimeoutSnap = roleTimeoutService.captureFrontmostContext()
-        XCTAssertEqual(roleTimeoutSnap.selectedText, "selection-still-read")
-        XCTAssertEqual(roleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 1)
+        let editorSnap = editorService.captureFrontmostContext()
+        XCTAssertEqual(editorSnap.selectedText, "selection-still-read")
+        XCTAssertEqual(editorSession.counters.withLock { $0.urlCalls }, 0)
+        XCTAssertEqual(editorSession.counters.withLock { $0.selectedTextCalls }, 1)
 
-        // Case 3: AXSubrole error does not block reading focused selection
-        let subroleTimeoutSession = MockAXSession(
+        // Case 3: Failed acquireFocusedElement skips selectedText read cleanly
+        let failedFocusSession = MockAXSession(
             windowTitle: "Sign In",
-            roleResult: .value("AXTextField"),
-            subroleResult: .failed(AXError.cannotComplete.rawValue),
-            selectedText: "selection-still-read-subrole"
+            acquireFocusedSucceeds: false,
+            selectedText: "unreachable-selection"
         )
-        let subroleTimeoutService = ContextProbeService(
+        let failedFocusService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2004)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 90) },
-            axReader: MockAXReader(session: subroleTimeoutSession)
+            axReader: MockAXReader(session: failedFocusSession)
         )
-        let subroleTimeoutSnap = subroleTimeoutService.captureFrontmostContext()
-        XCTAssertEqual(subroleTimeoutSnap.selectedText, "selection-still-read-subrole")
-        XCTAssertEqual(subroleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 1)
+        let failedFocusSnap = failedFocusService.captureFrontmostContext()
+        XCTAssertEqual(failedFocusSnap.selectedText, "")
+        XCTAssertEqual(failedFocusSession.counters.withLock { $0.selectedTextCalls }, 0)
     }
 
     func testProbeReadsPrivateBrowsingWindowTitleURLAndSelection() {
         let session = MockAXSession(
             windowTitle: "Docs Page - \u{65E0}\u{75D5}\u{6D4F}\u{89C8}",
             browserURL: "https://private.example.com/docs?code=200&key=overview#top",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
             selectedText: "selected text in private window"
         )
 
@@ -522,8 +488,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let session = MockAXSession(
             windowTitle: "Article",
             browserURL: "https://swift.org",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
             selectedText: "should not reach selection after budget exhausted",
             onEachHop: { clock.advance(by: 0.030) }
         )
@@ -611,8 +575,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let session = MockAXSession(
             windowTitle: "Review /Users/alice/repo/config.yaml",
             browserURL: "https://github.com/org/repo/pull/1?tab=files&token=secret123&api_key=k999#diff-1",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
             selectedText: "export OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890 in /Volumes/Work/app"
         )
 

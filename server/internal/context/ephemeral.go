@@ -146,7 +146,7 @@ func sanitizeEphemeralURL(raw string, maxRunes int) string {
 		return ""
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
 		return ""
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))

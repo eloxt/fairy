@@ -1349,14 +1349,14 @@ final class QuickChatV2Tests: XCTestCase {
         )
         XCTAssertEqual(hitBelowHighLayer?.windowID, 611, "System Settings window must be hit cleanly")
 
-        // 3. Translucent overlay (alpha < 0.99) above 1Password does not occlude 1Password in marquee attribution
+        // 3. Translucent overlay (alpha < 0.99) covering 50% of marquee above 1Password does not occlude 1Password in marquee attribution
         let translucentOverlay = QuickChatWindowCandidate(
             windowID: 614,
             ownerPID: 6104,
             bundleID: "com.apple.Notes",
             appName: "Notes",
             windowTitle: "HUD",
-            cgBounds: CGRect(x: 100, y: 100, width: 500, height: 500),
+            cgBounds: CGRect(x: 180, y: 180, width: 100, height: 200),
             layer: 0,
             alpha: 0.5
         )
@@ -1375,7 +1375,12 @@ final class QuickChatV2Tests: XCTestCase {
             windows: [translucentOverlay, vaultWin],
             excludingWindowIDs: []
         )
-        XCTAssertNotNil(marqueeThroughTranslucent.primaryWindow)
+        XCTAssertEqual(
+            marqueeThroughTranslucent.primaryWindow?.windowID,
+            615,
+            "Translucent overlay covering 50% must not occlude underlying 1Password window covering 100%"
+        )
+        XCTAssertEqual(marqueeThroughTranslucent.primaryWindow?.appName, "1Password")
 
         // 4. Empty kCGWindowName falls back to AXWindow title & still probes Incognito browser element normally
         let untitledBrowser = QuickChatWindowCandidate(
@@ -2281,6 +2286,361 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertTrue(bodyStr.contains("\"reply_to_message_id\":\"msg-quote-42\""), "Stage 3 repick send must preserve reply_to_message_id")
         XCTAssertTrue(bodyStr.contains("\"attachment_ids\":[\"att-99\"]"), "Stage 3 repick send must preserve attachment_ids")
         XCTAssertTrue(bodyStr.contains("\"ephemeral_context\""), "Stage 3 repick send must preserve ephemeral_context")
+    }
+
+    // MARK: - 20. R2 Same-Process Zero-IPC Direct NSWindow Probing & Overlay Hit-Test Exclusion (P1-1)
+
+    @MainActor
+    func test20_R2InProcessDirectNSWindowProbingAndOverlayHitTestExclusion() async throws {
+        let primaryScreenFrame = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let primaryH = primaryScreenFrame.height
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        // Create a real Fairy main-like NSWindow containing real AppKit child controls
+        let winOriginX = primaryScreenFrame.minX + min(120, max(20, primaryScreenFrame.width - 460))
+        let winOriginY = primaryScreenFrame.minY + min(180, max(20, primaryScreenFrame.height - 320))
+        let targetWinFrame = CGRect(x: winOriginX, y: winOriginY, width: 420, height: 280)
+        let targetWindow = NSWindow(
+            contentRect: targetWinFrame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        targetWindow.title = "Fairy Main Window"
+        targetWindow.isReleasedWhenClosed = false
+
+        let contentView = NSView(frame: NSRect(origin: .zero, size: targetWinFrame.size))
+        let button = NSButton(frame: NSRect(x: 40, y: 100, width: 220, height: 44))
+        button.title = "Inspect Fairy Control"
+        button.bezelStyle = .rounded
+        contentView.addSubview(button)
+
+        let label = NSTextField(labelWithString: "Fairy Settings Summary")
+        label.frame = NSRect(x: 40, y: 170, width: 260, height: 32)
+        contentView.addSubview(label)
+
+        targetWindow.contentView = contentView
+        targetWindow.orderFrontRegardless()
+        defer {
+            targetWindow.orderOut(nil)
+            targetWindow.close()
+        }
+        targetWindow.displayIfNeeded()
+
+        // Place a real QuickChatPickerOverlayPanel directly over the target window
+        let overlayPanel = QuickChatPickerOverlayPanel(screenFrame: primaryScreenFrame)
+        overlayPanel.orderFrontRegardless()
+        defer {
+            overlayPanel.orderOut(nil)
+            overlayPanel.close()
+        }
+
+        XCTAssertGreaterThan(targetWindow.windowNumber, 0, "Real NSWindow must have a valid CGWindowID")
+        XCTAssertGreaterThan(overlayPanel.windowNumber, 0, "Real QuickChatPickerOverlayPanel must have a valid CGWindowID")
+
+        let targetWindowID = CGWindowID(targetWindow.windowNumber)
+        let overlayWindowID = CGWindowID(overlayPanel.windowNumber)
+
+        let buttonScreenRect = targetWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let targetAppKitCenter = CGPoint(x: buttonScreenRect.midX, y: buttonScreenRect.midY)
+        let targetCGPoint = QuickChatCoordinateSpace.appKitToCG(point: targetAppKitCenter, primaryHeight: primaryH)
+
+        // Overlay panel and canvas view MUST return nil from accessibilityHitTest(_:)
+        XCTAssertNil(
+            overlayPanel.accessibilityHitTest(targetAppKitCenter),
+            "QuickChatPickerOverlayPanel must return nil from accessibilityHitTest so it never steals same-process hits"
+        )
+        XCTAssertNil(
+            overlayPanel.canvasView.accessibilityHitTest(targetAppKitCenter),
+            "QuickChatPickerCanvasView must return nil from accessibilityHitTest"
+        )
+
+        let overlayCGBounds = QuickChatCoordinateSpace.appKitToCG(rect: overlayPanel.frame, primaryHeight: primaryH)
+        let targetCGBounds = QuickChatCoordinateSpace.appKitToCG(rect: targetWindow.frame, primaryHeight: primaryH)
+
+        let overlayCandidate = QuickChatWindowCandidate(
+            windowID: overlayWindowID,
+            ownerPID: ownPID,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "",
+            cgBounds: overlayCGBounds,
+            layer: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 2
+        )
+        // Leave kCGWindowName empty to also verify same-process NSWindow.title fallback!
+        let targetCandidate = QuickChatWindowCandidate(
+            windowID: targetWindowID,
+            ownerPID: ownPID,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "",
+            cgBounds: targetCGBounds,
+            layer: 0
+        )
+
+        let liveReader = LiveQuickChatAXElementReader()
+        let engine = QuickChatElementProbeEngine(
+            windowListProvider: StaticWindowListProvider(windows: [overlayCandidate, targetCandidate]),
+            axReader: liveReader,
+            isAXTrusted: { true }
+        )
+        engine.setExcludedWindowIDs([overlayWindowID])
+
+        // 1. Main-thread probe: zero deadlock, hits child control directly (not overlay, not window fallback)
+        let mainStart = SCKWatch.monotonicNow()
+        let mainResult = engine.probeSync(atAppKitPoint: targetAppKitCenter, primaryScreenHeight: primaryH)
+        let mainElapsed = SCKWatch.monotonicNow() - mainStart
+        XCTAssertLessThan(mainElapsed, 0.5, "Same-process main-thread probe must return immediately with zero deadlock")
+        XCTAssertEqual(mainResult?.kind, .element, "Same-process probe must resolve real child element, not window fallback")
+        XCTAssertEqual(mainResult?.windowID, targetWindowID)
+        XCTAssertEqual(mainResult?.windowTitle, "Fairy Main Window")
+        XCTAssertTrue(
+            (mainResult?.snippet.contains("Inspect Fairy Control") == true)
+                || (mainResult?.extractedText.contains("Inspect Fairy Control") == true),
+            "Expected child control text 'Inspect Fairy Control', got snippet='\(mainResult?.snippet ?? "")' text='\(mainResult?.extractedText ?? "")'"
+        )
+
+        // 2. Background-thread probe: exercises DispatchQueue.main.async + DispatchSemaphore bridge with zero deadlock
+        let bgOutcome: (QuickChatProbeResult?, TimeInterval) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let start = SCKWatch.monotonicNow()
+                let res = engine.probeSync(atAppKitPoint: targetAppKitCenter, primaryScreenHeight: primaryH)
+                let elapsed = SCKWatch.monotonicNow() - start
+                continuation.resume(returning: (res, elapsed))
+            }
+        }
+        XCTAssertLessThan(bgOutcome.1, 0.5, "Same-process background-thread probe must return promptly with zero deadlock")
+        XCTAssertEqual(bgOutcome.0?.kind, .element, "Background-thread same-process probe must resolve real child element")
+        XCTAssertEqual(bgOutcome.0?.windowID, targetWindowID)
+        XCTAssertEqual(bgOutcome.0?.windowTitle, "Fairy Main Window")
+        XCTAssertTrue(
+            (bgOutcome.0?.snippet.contains("Inspect Fairy Control") == true)
+                || (bgOutcome.0?.extractedText.contains("Inspect Fairy Control") == true),
+            "Expected child control text from background probe, got snippet='\(bgOutcome.0?.snippet ?? "")' text='\(bgOutcome.0?.extractedText ?? "")'"
+        )
+
+        // 3. Direct overlay windowID is rejected, and no-windowID own-PID fallback never invokes self-process AX IPC
+        let overlayChain = liveReader.readElementChain(
+            pid: ownPID,
+            windowID: overlayWindowID,
+            cgPoint: targetCGPoint,
+            windowBounds: overlayCGBounds,
+            primaryScreenHeight: primaryH,
+            timeout: 0.035,
+            maxDepth: 6
+        )
+        XCTAssertTrue(overlayChain.isEmpty, "Probing a QuickChatPickerOverlayPanel windowID directly must return empty")
+
+        let noIDStart = SCKWatch.monotonicNow()
+        let noIDChain = liveReader.readElementChain(
+            pid: ownPID,
+            cgPoint: targetCGPoint,
+            windowBounds: targetCGBounds,
+            timeout: 0.035,
+            maxDepth: 6
+        )
+        let noIDTitle = liveReader.readWindowTitle(pid: ownPID, cgBounds: targetCGBounds, timeout: 0.035)
+        XCTAssertLessThan(SCKWatch.monotonicNow() - noIDStart, 0.2, "Own-PID fallback without windowID must never perform self-IPC")
+        XCTAssertTrue(noIDChain.isEmpty)
+        XCTAssertNil(noIDTitle)
+    }
+
+    // MARK: - 21. R2 Coordinator Stage 2 & Stage 3 Repick excludingWindowIDs Exact Set Verification (P2-1)
+
+    @MainActor
+    func test21_R2CoordinatorStage2AndStage3RepickExcludingWindowIDsExactSet() async throws {
+        // Create a real normal Fairy main window (MUST NEVER be excluded!)
+        let fairyMainWin = NSWindow(
+            contentRect: CGRect(x: 120, y: 120, width: 320, height: 220),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        fairyMainWin.title = "Fairy Main Window"
+        fairyMainWin.isReleasedWhenClosed = false
+        fairyMainWin.orderBack(nil)
+        defer {
+            fairyMainWin.orderOut(nil)
+            fairyMainWin.close()
+        }
+        XCTAssertGreaterThan(fairyMainWin.windowNumber, 0)
+        let fairyMainWinID = CGWindowID(fairyMainWin.windowNumber)
+
+        let recordedExcluded = OSAllocatedUnfairLock(initialState: [[CGWindowID]]())
+        let fakeCache = ShareableContentCache(
+            provider: {
+                ShareableContentSnapshot(
+                    displays: [
+                        ShareableDisplayInfo(
+                            displayID: CGMainDisplayID(),
+                            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                            width: 1440,
+                            height: 900
+                        ),
+                    ],
+                    windows: []
+                )
+            }
+        )
+        let spyCapture = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: fakeCache,
+            preflightPermission: { true },
+            rectCapturer: { _, _, excludingWindowIDs, _ in
+                recordedExcluded.withLock { $0.append(excludingWindowIDs) }
+                return Self.makeSolidCGImage(width: 120, height: 80)
+            }
+        )
+
+        let now = Date()
+        let sendRespBody = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: SendMessageResponse(
+                    userMessage: MessageDTO(
+                        id: "srv-excl-1",
+                        botID: "bot-qcv2-1",
+                        userID: "u-qcv2-1",
+                        seq: 1,
+                        clientMsgID: "cid-excl-1",
+                        role: .user,
+                        content: "Seed",
+                        status: .completed,
+                        createdAt: now,
+                        updatedAt: now
+                    ),
+                    assistantMessage: nil,
+                    runID: ""
+                ),
+                error: nil
+            )
+        )
+        let (coord, _, _, _, _, suite) = try await makeFixture(
+            screenCaptureService: spyCapture,
+            nowProvider: { 500.0 },
+            transportHandler: { req in
+                if req.url.path == "/v1/bots/bot-qcv2-1/messages", req.method == "POST" {
+                    return HTTPResponse(statusCode: 200, body: sendRespBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"data\":{}}".utf8))
+            }
+        )
+        defer {
+            coord.dismissImmediately()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        let sel = QuickChatPickedSelection(
+            appKitRect: CGRect(x: 200, y: 300, width: 320, height: 140),
+            cgRect: CGRect(x: 200, y: 460, width: 320, height: 140),
+            displayID: CGMainDisplayID(),
+            isCustomRegion: false,
+            snapshot: EphemeralContextSnapshot(appName: "Fairy", windowTitle: "Fairy Main Window"),
+            appIcon: nil,
+            snippet: "Fairy Main Window"
+        )
+        let dummyAvatar = NSImage(size: NSSize(width: 28, height: 28))
+
+        // Case A: Stage 2 with active overlay + visible floating panel + active flight panel
+        coord.flyBackAnimator.flyBack(
+            from: CGPoint(x: 400, y: 400),
+            to: CGPoint(x: 1320, y: 876),
+            avatarImage: dummyAvatar,
+            reduceMotionOverride: false
+        )
+        let stage2FlightID = try XCTUnwrap(coord.flyBackAnimator.activeFlightWindowID, "Active flight panel must have a visible CGWindowID")
+
+        coord.enterStage2Capsule(selection: sel, initialText: "")
+        let stage2Captured = await waitUntil(timeoutSeconds: 2.0) {
+            recordedExcluded.withLock { $0.count >= 1 }
+        }
+        XCTAssertTrue(stage2Captured)
+
+        let stage2OverlayIDs = coord.pickerController.overlayWindowNumbers
+        XCTAssertFalse(stage2OverlayIDs.isEmpty, "Stage 2 locked overlay panels must be active")
+        XCTAssertTrue(coord.floatingPanelController.panel.isVisible)
+        let floatingPanelID = CGWindowID(coord.floatingPanelController.panel.windowNumber)
+        XCTAssertGreaterThan(floatingPanelID, 0)
+
+        let stage2Set = Set(recordedExcluded.withLock { $0[0] })
+        let expectedStage2 = stage2OverlayIDs.union([floatingPanelID, stage2FlightID])
+        XCTAssertEqual(stage2Set, expectedStage2, "Stage 2 excludingWindowIDs must exactly equal active overlays + visible floating panel + active flight panel")
+        XCTAssertFalse(stage2Set.contains(fairyMainWinID), "Normal Fairy main window must NEVER be excluded in Stage 2")
+
+        // Case B: Stage 2 after flight panel is hidden/cancelled -> hidden flight panel is NOT excluded
+        coord.flyBackAnimator.cancelInFlight()
+        XCTAssertNil(coord.flyBackAnimator.activeFlightWindowID)
+
+        coord.enterStage2Capsule(selection: sel, initialText: "")
+        let stage2NoFlightCaptured = await waitUntil(timeoutSeconds: 2.0) {
+            recordedExcluded.withLock { $0.count >= 2 }
+        }
+        XCTAssertTrue(stage2NoFlightCaptured)
+
+        let stage2NoFlightSet = Set(recordedExcluded.withLock { $0[1] })
+        let expectedStage2NoFlight = coord.pickerController.overlayWindowNumbers.union([floatingPanelID])
+        XCTAssertEqual(stage2NoFlightSet, expectedStage2NoFlight, "Stage 2 excludingWindowIDs must drop hidden flight panel")
+        XCTAssertFalse(stage2NoFlightSet.contains(stage2FlightID), "Hidden flight panel must not be in excludingWindowIDs")
+        XCTAssertFalse(stage2NoFlightSet.contains(fairyMainWinID), "Normal Fairy main window must NEVER be excluded")
+
+        // Case C: Stage 3 repick with visible floating mini-chat panel + active flight panel (overlays hidden!)
+        await coord.submitStage2Draft("Seed", animated: false)
+        XCTAssertEqual(coord.stage, .miniChatExpanded)
+
+        coord.startStage1Picking(returningToMiniChat: true, initialPointerLocation: CGPoint(x: 300, y: 500))
+        let repickPriorOverlayIDs = coord.pickerController.overlayWindowNumbers
+        XCTAssertFalse(repickPriorOverlayIDs.isEmpty)
+
+        coord.flyBackAnimator.flyBack(
+            from: CGPoint(x: 420, y: 420),
+            to: CGPoint(x: 1320, y: 876),
+            avatarImage: dummyAvatar,
+            reduceMotionOverride: false
+        )
+        let repickFlightID = try XCTUnwrap(coord.flyBackAnimator.activeFlightWindowID)
+
+        let repickProbe = QuickChatProbeResult(
+            generation: 1,
+            kind: .element,
+            appKitFrame: sel.appKitRect,
+            cgFrame: sel.cgRect,
+            displayID: CGMainDisplayID(),
+            windowID: fairyMainWinID,
+            ownerPID: ProcessInfo.processInfo.processIdentifier,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "Fairy Main Window",
+            snippet: "Fairy Main Window",
+            extractedText: "Fairy Main Window",
+            axDegraded: false
+        )
+        coord.handlePickerAction(.clickedElement(repickProbe, pointerAppKitPoint: CGPoint(x: 300, y: 360)))
+        XCTAssertEqual(coord.stage, .miniChatExpanded)
+
+        let stage3RepickCaptured = await waitUntil(timeoutSeconds: 2.0) {
+            recordedExcluded.withLock { $0.count >= 3 }
+        }
+        XCTAssertTrue(stage3RepickCaptured)
+
+        let stage3RepickSet = Set(recordedExcluded.withLock { $0[2] })
+        let expectedStage3Repick: Set<CGWindowID> = [floatingPanelID, repickFlightID]
+        XCTAssertEqual(stage3RepickSet, expectedStage3Repick, "Stage 3 repick excludingWindowIDs must exactly equal visible floating panel + active flight panel")
+        XCTAssertTrue(stage3RepickSet.isDisjoint(with: repickPriorOverlayIDs), "Hidden Stage 1 overlays must not be in Stage 3 repick excludingWindowIDs")
+        XCTAssertFalse(stage3RepickSet.contains(fairyMainWinID), "Normal Fairy main window must NEVER be excluded in Stage 3 repick")
+
+        // Case D: Stage 3 repick after flight panel is hidden -> only visible floating panel excluded
+        coord.flyBackAnimator.cancelInFlight()
+        coord.startStage1Picking(returningToMiniChat: true, initialPointerLocation: CGPoint(x: 300, y: 500))
+        coord.handlePickerAction(.clickedElement(repickProbe, pointerAppKitPoint: CGPoint(x: 300, y: 360)))
+
+        let stage3NoFlightCaptured = await waitUntil(timeoutSeconds: 2.0) {
+            recordedExcluded.withLock { $0.count >= 4 }
+        }
+        XCTAssertTrue(stage3NoFlightCaptured)
+
+        let stage3NoFlightSet = Set(recordedExcluded.withLock { $0[3] })
+        XCTAssertEqual(stage3NoFlightSet, [floatingPanelID], "Stage 3 repick with no flight panel must only exclude visible floating panel")
+        XCTAssertFalse(stage3NoFlightSet.contains(repickFlightID))
+        XCTAssertFalse(stage3NoFlightSet.contains(fairyMainWinID))
     }
 
     @MainActor

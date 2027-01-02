@@ -487,6 +487,10 @@ public final class QuickChatPickerCanvasView: NSView {
         applyHintPillColors()
     }
 
+    public override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        nil
+    }
+
     public func setAvatarImage(_ image: NSImage?) {
         avatarImageView.image = image
     }
@@ -670,6 +674,10 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        nil
+    }
 
     override func mouseMoved(with event: NSEvent) {
         onMouseMoved?(NSEvent.mouseLocation)
