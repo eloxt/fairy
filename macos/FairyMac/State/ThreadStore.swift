@@ -651,9 +651,12 @@ public final class ThreadStore {
         let ext = fileURL.pathExtension.lowercased()
         let utType = UTType(filenameExtension: ext)
         let mimeType: String
-        if ext == "skill" {
+        switch ext {
+        case "skill", "zip":
             mimeType = "application/zip"
-        } else {
+        case "md", "markdown":
+            mimeType = "text/markdown"
+        default:
             mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
         }
         let isImage = utType?.conforms(to: .image) ?? false

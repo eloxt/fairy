@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 public enum SkillImportOutcome: Sendable, Equatable {
     case imported(SkillDetailDTO)
     case slugConflict(upload: PackagedSkillUpload, details: SkillSlugConflictDetails)
+    case busy
     case failed(String)
 }
 
@@ -136,6 +137,7 @@ public final class BotSettingsInspectorViewModel {
     /// Packages (when `url` is a folder) or validates (when `url` is a file) off the main thread
     /// and uploads to `POST /v1/bots/{id}/skills/import`.
     public func importSkill(from url: URL) async -> SkillImportOutcome {
+        guard !isImportingSkill else { return .busy }
         guard let client = try? session.activeAPIClient() else {
             let msg = localizedSkillError(FairyAPIError.unauthorized)
             skillErrorMessage = msg
@@ -157,6 +159,7 @@ public final class BotSettingsInspectorViewModel {
     }
 
     public func confirmOverwriteImport(upload: PackagedSkillUpload) async -> SkillImportOutcome {
+        guard !isImportingSkill else { return .busy }
         guard let client = try? session.activeAPIClient() else {
             let msg = localizedSkillError(FairyAPIError.unauthorized)
             skillErrorMessage = msg
@@ -659,6 +662,8 @@ public struct BotSettingsInspectorView: View {
                 l10n: l10n,
                 onSaved: { saved in
                     viewModel.upsertSkillSummary(saved.summary)
+                    viewModel.skillAdaptationHints = saved.effectiveAdaptationHints
+                    viewModel.skillErrorMessage = nil
                 },
                 onDismiss: {
                     activeSkillEditorMode = nil
@@ -792,7 +797,12 @@ public struct BotSettingsInspectorView: View {
     }
 
     private func presentImportOpenPanel() {
-        guard let targetWindow = resolvedHostWindow(), targetWindow.attachedSheet == nil else {
+        guard !viewModel.isImportingSkill else { return }
+        guard let targetWindow = resolvedHostWindow() else {
+            viewModel.skillErrorMessage = l10n.localized("error.unknown")
+            return
+        }
+        guard targetWindow.attachedSheet == nil else {
             return
         }
         let panel = NSOpenPanel()
@@ -815,6 +825,7 @@ public struct BotSettingsInspectorView: View {
     }
 
     private func handleSkillDrop(providers: [NSItemProvider]) -> Bool {
+        guard !viewModel.isImportingSkill else { return false }
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
@@ -845,7 +856,10 @@ public struct BotSettingsInspectorView: View {
     }
 
     private func presentOverwriteConflictAlert(upload: PackagedSkillUpload, details: SkillSlugConflictDetails) {
-        guard let targetWindow = resolvedHostWindow() else { return }
+        guard let targetWindow = resolvedHostWindow() else {
+            viewModel.skillErrorMessage = l10n.localized("error.unknown")
+            return
+        }
         let alert = SkillAlertFactory.makeOverwriteConflictAlert(existingName: details.existingName, l10n: l10n)
         alert.beginSheetModal(for: targetWindow) { response in
             guard response == .alertSecondButtonReturn else { return }
@@ -856,7 +870,10 @@ public struct BotSettingsInspectorView: View {
     }
 
     private func presentDeleteSkillAlert(for skill: SkillSummaryDTO) {
-        guard let targetWindow = resolvedHostWindow() else { return }
+        guard let targetWindow = resolvedHostWindow() else {
+            viewModel.skillErrorMessage = l10n.localized("error.unknown")
+            return
+        }
         let alert = SkillAlertFactory.makeDeleteAlert(skillName: skill.name, l10n: l10n)
         alert.beginSheetModal(for: targetWindow) { response in
             guard response == .alertSecondButtonReturn else { return }
@@ -870,7 +887,10 @@ public struct BotSettingsInspectorView: View {
         Task { @MainActor in
             let result = await viewModel.exportSkillZip(skill)
             guard case .success(let payload) = result else { return }
-            guard let targetWindow = resolvedHostWindow() else { return }
+            guard let targetWindow = resolvedHostWindow() else {
+                viewModel.skillErrorMessage = l10n.localized("error.unknown")
+                return
+            }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.zip]
             panel.nameFieldStringValue = payload.filename

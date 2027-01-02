@@ -220,7 +220,15 @@ public final class ShareViewController: UIViewController {
                         defer { if scoped { parsedURL.stopAccessingSecurityScopedResource() } }
                         let rawName = parsedURL.lastPathComponent.isEmpty ? "shared-file.bin" : parsedURL.lastPathComponent
                         let ext = parsedURL.pathExtension.lowercased()
-                        let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                        let mime: String
+                        switch ext {
+                        case "skill", "zip":
+                            mime = "application/zip"
+                        case "md", "markdown":
+                            mime = "text/markdown"
+                        default:
+                            mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                        }
                         let dest = tempDirectory.appendingPathComponent("\(UUID().uuidString)-\(rawName)", isDirectory: false)
                         if (try? FileManager.default.copyItem(at: parsedURL, to: dest)) != nil {
                             let normalized = ImageUploadNormalizer.normalizeIfNeeded(

@@ -42,43 +42,41 @@ public struct SkillEditorDraft: Equatable, Sendable {
     }
 
     public var trimmedNameCount: Int {
-        name.trimmingCharacters(in: .whitespacesAndNewlines).count
+        name.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
     }
 
     public var trimmedDescriptionCount: Int {
-        description.trimmingCharacters(in: .whitespacesAndNewlines).count
+        description.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
     }
 
     public var trimmedContentCount: Int {
-        content.trimmingCharacters(in: .whitespacesAndNewlines).count
+        content.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
     }
 
     public var isNameOverLimit: Bool {
-        name.count > SkillValidationBounds.maxNameLength
+        trimmedNameCount > SkillValidationBounds.maxNameLength
     }
 
     public var isDescriptionOverLimit: Bool {
-        description.count > SkillValidationBounds.maxDescriptionLength
+        trimmedDescriptionCount > SkillValidationBounds.maxDescriptionLength
     }
 
     public var isContentOverLimit: Bool {
-        content.count > SkillValidationBounds.maxContentLength
+        trimmedContentCount > SkillValidationBounds.maxContentLength
     }
 
     public var isNameValid: Bool {
-        trimmedNameCount >= 1 && trimmedNameCount <= SkillValidationBounds.maxNameLength && !isNameOverLimit
+        trimmedNameCount >= 1 && trimmedNameCount <= SkillValidationBounds.maxNameLength
     }
 
     public var isDescriptionValid: Bool {
         trimmedDescriptionCount >= SkillValidationBounds.minDescriptionLength
             && trimmedDescriptionCount <= SkillValidationBounds.maxDescriptionLength
-            && !isDescriptionOverLimit
     }
 
     public var isContentValid: Bool {
         trimmedContentCount >= 1
             && trimmedContentCount <= SkillValidationBounds.maxContentLength
-            && !isContentOverLimit
     }
 
     public var canSubmit: Bool {
@@ -86,11 +84,11 @@ public struct SkillEditorDraft: Equatable, Sendable {
     }
 
     public var descriptionCountLabel: String {
-        "\(Self.formattedCount(description.count)) / 1,024"
+        "\(Self.formattedCount(trimmedDescriptionCount)) / 1,024"
     }
 
     public var contentCountLabel: String {
-        "\(Self.formattedCount(content.count)) / 60,000"
+        "\(Self.formattedCount(trimmedContentCount)) / 60,000"
     }
 
     public func toCreateRequest() -> CreateBotSkillRequest {
@@ -118,7 +116,9 @@ public struct SkillEditorDraft: Equatable, Sendable {
     private static func formattedCount(_ count: Int) -> String {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSeparator = ","
         return formatter.string(from: NSNumber(value: count)) ?? "\(count)"
     }
 }
@@ -190,17 +190,29 @@ struct SkillHostWindowAccessor: NSViewRepresentable {
 
     func updateNSView(_ nsView: WindowObserverNSView, context: Context) {
         nsView.onWindowChange = onWindowChange
-        if let window = nsView.window {
-            onWindowChange(window)
-        }
+        nsView.notifyWindowChangeIfNeeded(nsView.window)
     }
 
     final class WindowObserverNSView: NSView {
         var onWindowChange: ((NSWindow?) -> Void)?
+        private weak var lastReportedWindow: NSWindow?
+        private var hasReportedInitialWindow = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            onWindowChange?(window)
+            notifyWindowChangeIfNeeded(window)
+        }
+
+        func notifyWindowChangeIfNeeded(_ currentWindow: NSWindow?) {
+            if hasReportedInitialWindow && currentWindow === lastReportedWindow {
+                return
+            }
+            hasReportedInitialWindow = true
+            lastReportedWindow = currentWindow
+            let callback = onWindowChange
+            DispatchQueue.main.async { [weak currentWindow] in
+                callback?(currentWindow)
+            }
         }
     }
 }
@@ -399,7 +411,7 @@ public struct SkillEditorSheetView: View {
                                 .foregroundStyle(FairyTheme.inkSecondary)
                             Spacer(minLength: 0)
                             if draft.isNameOverLimit {
-                                Text("\(draft.name.count) / 128")
+                                Text("\(draft.trimmedNameCount) / 128")
                                     .font(FairyTheme.Typography.micro11)
                                     .foregroundStyle(FairyTheme.semanticDanger)
                                     .fairyMonospacedDigits()
@@ -763,7 +775,7 @@ public struct SkillEditorSheetView: View {
         }
         let details = apiError.skillVersionConflictDetails
         var latestDetail = details?.current
-        var latestVersion = details?.currentVersion ?? ((draft.expectedVersion ?? 1) + 1)
+        var latestVersion = details?.currentVersion
 
         if latestDetail == nil, let client = try? session.activeAPIClient(),
            let fetched = try? await client.getBotSkill(botID: botID, skillID: skillID) {
@@ -771,12 +783,17 @@ public struct SkillEditorSheetView: View {
             latestVersion = fetched.version
         }
 
+        guard let resolvedVersion = latestVersion ?? latestDetail?.version else {
+            errorMessage = SkillErrorLocalizer.localize(apiError, locale: l10n.resolvedBundleCode)
+            return
+        }
+
         guard let targetWindow = hostWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else {
             errorMessage = SkillErrorLocalizer.localize(apiError, locale: l10n.resolvedBundleCode)
             return
         }
 
-        let alert = SkillAlertFactory.makeVersionConflictAlert(currentVersion: latestVersion, l10n: l10n)
+        let alert = SkillAlertFactory.makeVersionConflictAlert(currentVersion: resolvedVersion, l10n: l10n)
         alert.beginSheetModal(for: targetWindow) { response in
             Task { @MainActor in
                 if response == .alertFirstButtonReturn {
@@ -791,7 +808,7 @@ public struct SkillEditorSheetView: View {
                     if let latestDetail {
                         self.detail = latestDetail
                     }
-                    self.draft.expectedVersion = latestVersion
+                    self.draft.expectedVersion = resolvedVersion
                     self.errorMessage = nil
                 }
             }
@@ -824,6 +841,7 @@ public struct SkillEditorSheetView: View {
         panel.canCreateDirectories = true
 
         guard let targetWindow = hostWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else {
+            errorMessage = l10n.localized("error.unknown")
             return
         }
         panel.beginSheetModal(for: targetWindow) { response in

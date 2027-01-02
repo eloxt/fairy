@@ -49,9 +49,13 @@ public struct IOSSkillEditorDraft: Equatable, Sendable {
         content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public var nameCount: Int { trimmedName.count }
-    public var descriptionCount: Int { trimmedDescription.count }
-    public var contentCount: Int { trimmedContent.count }
+    public var nameCount: Int { trimmedName.unicodeScalars.count }
+    public var descriptionCount: Int { trimmedDescription.unicodeScalars.count }
+    public var contentCount: Int { trimmedContent.unicodeScalars.count }
+
+    public var isNameOverLimit: Bool {
+        nameCount > SkillValidationBounds.maxNameLength
+    }
 
     public var isNameValid: Bool {
         nameCount >= 1 && nameCount <= SkillValidationBounds.maxNameLength
@@ -208,8 +212,10 @@ public struct SkillEditorSheet: View {
     @State private var isExporting = false
     @State private var errorMessage: String?
     @State private var versionConflictCurrentVersion: Int?
+    @State private var versionConflictDetail: SkillDetailDTO?
     @State private var showVersionConflictAlert = false
     @State private var exportedZipFile: ExportedSkillZipFile?
+    @State private var exportedZipDirURL: URL?
 
     public init(
         session: AppSessionController,
@@ -260,12 +266,22 @@ public struct SkillEditorSheet: View {
                     }
                 } else {
                     Section {
-                        TextField(
-                            FairyL10n.string("skill.editor.name_placeholder", locale: localeCode),
-                            text: $draft.name
-                        )
-                        .font(.system(size: 15))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                        HStack(spacing: 8) {
+                            TextField(
+                                FairyL10n.string("skill.editor.name_placeholder", locale: localeCode),
+                                text: $draft.name
+                            )
+                            .font(.system(size: 15))
+                            .foregroundStyle(MonochromeTokens.inkPrimary)
+
+                            if draft.isNameOverLimit {
+                                Text("\(draft.nameCount) / \(SkillValidationBounds.maxNameLength)")
+                                    .font(.system(size: 12))
+                                    .monospacedDigit()
+                                    .foregroundStyle(MonochromeTokens.semanticDanger)
+                                    .fixedSize()
+                            }
+                        }
 
                         ZStack(alignment: .topLeading) {
                             if draft.description.isEmpty {
@@ -478,7 +494,13 @@ public struct SkillEditorSheet: View {
                 isPresented: $showVersionConflictAlert
             ) {
                 Button(FairyL10n.string("skill.conflict.pull_latest", locale: localeCode)) {
-                    if let skillID = mode.skillID {
+                    if let latestDetail = versionConflictDetail {
+                        detail = latestDetail
+                        draft = IOSSkillEditorDraft(detail: latestDetail)
+                        errorMessage = nil
+                        versionConflictDetail = nil
+                    } else if let skillID = mode.skillID {
+                        versionConflictDetail = nil
                         Task { await loadDetail(skillID: skillID) }
                     }
                 }
@@ -490,29 +512,32 @@ public struct SkillEditorSheet: View {
                     ),
                     role: .cancel
                 ) {
-                    if let latest = versionConflictCurrentVersion {
+                    if let latestDetail = versionConflictDetail {
+                        detail = latestDetail
+                        draft.expectedVersion = latestDetail.version
+                    } else if let latest = versionConflictCurrentVersion {
                         draft.expectedVersion = latest
                     }
+                    versionConflictDetail = nil
+                    errorMessage = nil
                 }
             } message: {
                 Text(
                     FairyL10n.string(
                         "skill.conflict.message",
                         locale: localeCode,
-                        args: ["version": "\(versionConflictCurrentVersion ?? (draft.expectedVersion + 1))"]
+                        args: ["version": "\(versionConflictCurrentVersion ?? draft.expectedVersion)"]
                     )
                 )
             }
             .sheet(
                 item: $exportedZipFile,
                 onDismiss: {
-                    if let file = exportedZipFile {
-                        try? FileManager.default.removeItem(at: file.fileURL)
-                    }
+                    Self.cleanupExportDirectory(&exportedZipDirURL)
                 }
             ) { exported in
                 SkillZipActivityShareSheet(fileURL: exported.fileURL) {
-                    try? FileManager.default.removeItem(at: exported.fileURL)
+                    Self.cleanupExportDirectory(&exportedZipDirURL)
                     exportedZipFile = nil
                 }
             }
@@ -573,9 +598,22 @@ public struct SkillEditorSheet: View {
         } catch let apiError as FairyAPIError {
             FairyHaptics.error()
             if apiError.isSkillVersionConflict {
-                versionConflictCurrentVersion = apiError.skillVersionConflictDetails?.currentVersion
-                    ?? (draft.expectedVersion + 1)
-                showVersionConflictAlert = true
+                let details = apiError.skillVersionConflictDetails
+                var latestDetail = details?.current
+                var latestVersion = details?.currentVersion
+                if latestDetail == nil, let skillID = mode.skillID {
+                    if let fetched = try? await client.getBotSkill(botID: botID, skillID: skillID) {
+                        latestDetail = fetched
+                        latestVersion = fetched.version
+                    }
+                }
+                if let resolvedVersion = latestVersion ?? latestDetail?.version {
+                    versionConflictDetail = latestDetail
+                    versionConflictCurrentVersion = resolvedVersion
+                    showVersionConflictAlert = true
+                } else {
+                    errorMessage = SkillErrorLocalizer.localize(apiError, locale: localeCode)
+                }
             } else {
                 errorMessage = SkillErrorLocalizer.localize(apiError, locale: localeCode)
             }
@@ -596,19 +634,51 @@ public struct SkillEditorSheet: View {
         defer { isExporting = false }
 
         do {
-            let payload = try await client.exportBotSkillZip(botID: botID, skillID: skillID)
-            let rawName = payload.filename.isEmpty ? "\(fallbackSlug).zip" : payload.filename
-            let safeName = (rawName as NSString).lastPathComponent
-            let destDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("FairySkillExport-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let destURL = destDir.appendingPathComponent(safeName, isDirectory: false)
-            try payload.data.write(to: destURL, options: .atomic)
-            exportedZipFile = ExportedSkillZipFile(fileURL: destURL)
+            let payload = try await client.exportBotSkillZip(
+                botID: botID,
+                skillID: skillID,
+                fallbackSlug: fallbackSlug
+            )
+            Self.cleanupExportDirectory(&exportedZipDirURL)
+            let staged = try Self.stageExportZip(payload: payload, fallbackSlug: fallbackSlug)
+            exportedZipDirURL = staged.directoryURL
+            exportedZipFile = ExportedSkillZipFile(fileURL: staged.fileURL)
         } catch {
             FairyHaptics.error()
             errorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
         }
+    }
+
+    public static func resolveExportFilename(payloadFilename: String, fallbackSlug: String) -> String {
+        let trimmed = payloadFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = (trimmed as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !candidate.isEmpty,
+           candidate != ".",
+           candidate != "..",
+           !candidate.allSatisfy({ $0 == "." }),
+           candidate.lowercased() != ".zip" {
+            return candidate
+        }
+        return FairyAPIClient.sanitizedFallbackZipFilename(from: fallbackSlug)
+    }
+
+    public static func stageExportZip(
+        payload: SkillExportPayload,
+        fallbackSlug: String
+    ) throws -> (directoryURL: URL, fileURL: URL) {
+        let safeName = resolveExportFilename(payloadFilename: payload.filename, fallbackSlug: fallbackSlug)
+        let destDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FairySkillExport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destURL = destDir.appendingPathComponent(safeName, isDirectory: false)
+        try payload.data.write(to: destURL, options: .atomic)
+        return (destDir, destURL)
+    }
+
+    public static func cleanupExportDirectory(_ directoryURL: inout URL?) {
+        guard let dir = directoryURL else { return }
+        directoryURL = nil
+        try? FileManager.default.removeItem(at: dir)
     }
 
     private static func formattedBytes(_ bytes: Int) -> String {

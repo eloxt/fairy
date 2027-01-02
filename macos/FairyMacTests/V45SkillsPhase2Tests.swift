@@ -428,4 +428,176 @@ final class V45SkillsPhase2Tests: XCTestCase {
             XCTAssertFalse(source.contains(".runModal()"), "Forbidden .runModal() found in \(filename)")
         }
     }
+
+    // MARK: - 5. R2 Regression: Scalar Length Parity & Import Reentrancy Guard
+
+    @MainActor
+    func testR2ScalarLengthParityAndImportReentrancyGuard() async throws {
+        // 1. Go utf8.RuneCountInString(strings.TrimSpace(...)) parity:
+        // Each regional-indicator flag is 1 Character (grapheme) but 2 Unicode scalars.
+        let flag = "\u{1F1E8}\u{1F1F3}"
+        let sixFlags = String(repeating: flag, count: 6) // 6 graphemes, 12 scalars
+        let sixtyFiveFlags = String(repeating: flag, count: 65) // 65 graphemes, 130 scalars (> 128)
+
+        var draft = SkillEditorDraft(
+            name: "  " + String(repeating: "a", count: 128) + "\n",
+            description: "  " + sixFlags + "\n",
+            content: "\n  " + String(repeating: "x", count: SkillValidationBounds.maxContentLength) + "  \n"
+        )
+        XCTAssertEqual(draft.trimmedNameCount, 128)
+        XCTAssertFalse(draft.isNameOverLimit)
+        XCTAssertTrue(draft.isNameValid)
+        XCTAssertEqual(draft.trimmedDescriptionCount, 12)
+        XCTAssertEqual(draft.descriptionCountLabel, "12 / 1,024")
+        XCTAssertTrue(draft.isDescriptionValid)
+        XCTAssertEqual(draft.trimmedContentCount, SkillValidationBounds.maxContentLength)
+        XCTAssertEqual(draft.contentCountLabel, "60,000 / 60,000")
+        XCTAssertFalse(draft.isContentOverLimit)
+        XCTAssertTrue(draft.canSubmit)
+
+        draft.name = sixtyFiveFlags
+        XCTAssertEqual(draft.trimmedNameCount, 130)
+        XCTAssertTrue(draft.isNameOverLimit)
+        XCTAssertFalse(draft.isNameValid)
+        XCTAssertFalse(draft.canSubmit)
+
+        // 2. Concurrent import reentrancy guard: second call while in-flight returns .busy with 0 duplicate HTTP POSTs.
+        let now = Date()
+        let imported = SkillDetailDTO(
+            id: "sk-reent-1",
+            scope: .bot,
+            botID: "bot-1",
+            slug: "reent",
+            name: "Reentrancy Test",
+            description: "Verifies single-flight import guard.",
+            isEnabled: true,
+            version: 1,
+            createdBy: .import,
+            createdAt: now,
+            updatedAt: now,
+            content: "# Body"
+        )
+        let importedBody = try FairyJSON.encoder.encode(APIResponse(data: imported, error: nil))
+        actor ImportGate {
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var hasEntered = false
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var isReleased = false
+
+            func markEnteredAndWaitForRelease() async {
+                hasEntered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                if !isReleased {
+                    await withCheckedContinuation { cont in
+                        releaseContinuation = cont
+                    }
+                }
+            }
+
+            func waitUntilEntered() async {
+                if hasEntered { return }
+                await withCheckedContinuation { cont in
+                    enteredContinuation = cont
+                }
+            }
+
+            func release() {
+                isReleased = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+        final class AsyncGateTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let loginBody: Data
+            private let importedBody: Data
+            private let gate: ImportGate
+            private var recordedPaths: [String] = []
+
+            init(loginBody: Data, importedBody: Data, gate: ImportGate) {
+                self.loginBody = loginBody
+                self.importedBody = importedBody
+                self.gate = gate
+            }
+
+            var importRequestCount: Int {
+                lock.withLock { recordedPaths.filter { $0 == "/v1/bots/bot-1/skills/import" }.count }
+            }
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                lock.withLock { recordedPaths.append(request.url.path) }
+                if request.url.path == "/v1/auth/login" {
+                    return HTTPResponse(statusCode: 200, body: loginBody)
+                }
+                if request.url.path == "/v1/bots/bot-1/skills/import", request.method == "POST" {
+                    await gate.markEnteredAndWaitForRelease()
+                    return HTTPResponse(statusCode: 200, body: importedBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
+            }
+
+            func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+                HTTPResponse(statusCode: 200, body: Data())
+            }
+
+            func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+                HTTPStreamResponse(statusCode: 200, headers: [:], chunks: AsyncThrowingStream { $0.finish() })
+            }
+        }
+
+        let suite = "com.eloxt.fairy.tests.v45reent.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let l10n = LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self))
+        l10n.setPreference(.en)
+        let user = UserDTO(
+            id: "u-skills-1", email: "skills@fairy.test", nickname: "Skills Tester",
+            role: .user, status: .active, tokenVersion: 1, createdAt: now, updatedAt: now
+        )
+        let loginBody = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: AuthResponse(
+                    accessToken: "acc-skills", accessExpiresAt: now.addingTimeInterval(3600),
+                    refreshToken: "ref-skills", refreshExpiresAt: now.addingTimeInterval(86400),
+                    user: user
+                ),
+                error: nil
+            )
+        )
+        let gate = ImportGate()
+        let transport = AsyncGateTransport(loginBody: loginBody, importedBody: importedBody, gate: gate)
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: l10n,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "skills@fairy.test", password: "password123")
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reent-\(UUID().uuidString).md")
+        try Data("# Reentrancy\nBody.".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let vm = BotSettingsInspectorViewModel(session: session, botID: "bot-1")
+        let firstTask = Task { @MainActor in
+            await vm.importSkill(from: tempFile)
+        }
+        await gate.waitUntilEntered()
+
+        let secondOutcome = await vm.importSkill(from: tempFile)
+        XCTAssertEqual(secondOutcome, .busy)
+        await gate.release()
+
+        let firstOutcome = await firstTask.value
+        guard case .imported(let detail) = firstOutcome else {
+            XCTFail("Expected first import to succeed, got \(firstOutcome)")
+            return
+        }
+        XCTAssertEqual(detail.id, "sk-reent-1")
+        XCTAssertEqual(transport.importRequestCount, 1)
+    }
 }

@@ -123,6 +123,14 @@ public struct BotDetailSheet: View {
         self.botID = botID
     }
 
+    public static func skillDeleteDialogTitle(skillName: String, locale: String) -> String {
+        FairyL10n.string("skill.delete.title", locale: locale, args: ["name": skillName])
+    }
+
+    public static func skillDeleteDialogMessage(locale: String) -> String {
+        FairyL10n.string("skill.delete.message", locale: locale)
+    }
+
     public static var skillImportContentTypes: [UTType] {
         var types: [UTType] = [.plainText, .zip]
         var seen = Set(types)
@@ -330,7 +338,7 @@ public struct BotDetailSheet: View {
                 handleSkillFileImportResult(result)
             }
             .confirmationDialog(
-                FairyL10n.string("skill.delete.title", locale: localeCode),
+                Self.skillDeleteDialogTitle(skillName: pendingDeleteSkill?.name ?? "", locale: localeCode),
                 isPresented: Binding(
                     get: { pendingDeleteSkill != nil },
                     set: { if !$0 { pendingDeleteSkill = nil } }
@@ -347,14 +355,8 @@ public struct BotDetailSheet: View {
                     pendingDeleteSkill = nil
                 }
             } message: {
-                if let skill = pendingDeleteSkill {
-                    Text(
-                        FairyL10n.string(
-                            "skill.delete.message",
-                            locale: localeCode,
-                            args: ["name": skill.name]
-                        )
-                    )
+                if pendingDeleteSkill != nil {
+                    Text(Self.skillDeleteDialogMessage(locale: localeCode))
                 }
             }
             .alert(
@@ -365,11 +367,7 @@ public struct BotDetailSheet: View {
                     FairyL10n.string("skill.overwrite.confirm", locale: localeCode),
                     role: .destructive
                 ) {
-                    if let upload = pendingOverwriteUpload {
-                        pendingOverwriteUpload = nil
-                        pendingOverwriteDetails = nil
-                        Task { await uploadPreparedSkill(upload, overwrite: true) }
-                    }
+                    confirmOverwriteImport()
                 }
                 Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {
                     pendingOverwriteUpload = nil
@@ -1346,11 +1344,49 @@ public struct BotDetailSheet: View {
         }
 
         do {
-            let upload = try await SkillZipPackager.prepareUploadInBackground(from: url)
+            let upload = try await Self.prepareCoordinatedSkillUpload(from: url)
             await uploadPreparedSkill(upload, overwrite: false)
         } catch {
             FairyHaptics.error()
             skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private static func prepareCoordinatedSkillUpload(from url: URL) async throws -> PackagedSkillUpload {
+        try await Task.detached(priority: .userInitiated) {
+            var coordinatorError: NSError?
+            var result: Result<PackagedSkillUpload, Error>?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+                do {
+                    result = .success(try SkillZipPackager.prepareUpload(from: coordinatedURL))
+                } catch {
+                    result = .failure(error)
+                }
+            }
+            if let coordinatorError {
+                throw SkillPackageError.unreadableSource(coordinatorError.localizedDescription)
+            }
+            switch result {
+            case .success(let upload):
+                return upload
+            case .failure(let error):
+                throw error
+            case nil:
+                throw SkillPackageError.unreadableSource("File coordination returned no result")
+            }
+        }.value
+    }
+
+    private func confirmOverwriteImport() {
+        guard !isImportingSkill, let upload = pendingOverwriteUpload else { return }
+        pendingOverwriteUpload = nil
+        pendingOverwriteDetails = nil
+        Task {
+            isImportingSkill = true
+            skillErrorMessage = nil
+            defer { isImportingSkill = false }
+            await uploadPreparedSkill(upload, overwrite: true)
         }
     }
 
@@ -1372,11 +1408,15 @@ public struct BotDetailSheet: View {
             skillAdaptationHints = imported.effectiveAdaptationHints
             skillErrorMessage = nil
             FairyHaptics.success()
-        } catch let apiError as FairyAPIError where apiError.isSkillSlugConflict {
+        } catch let apiError as FairyAPIError where !overwrite && apiError.isSkillSlugConflict {
             pendingOverwriteUpload = upload
             pendingOverwriteDetails = apiError.skillSlugConflictDetails
                 ?? SkillSlugConflictDetails(slug: "", existingID: nil, existingName: upload.filename)
-            showOverwriteConfirm = true
+            // Yield past `.fileImporter` dismissal transition so SwiftUI does not drop the alert.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if pendingOverwriteUpload != nil {
+                showOverwriteConfirm = true
+            }
         } catch {
             FairyHaptics.error()
             skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)

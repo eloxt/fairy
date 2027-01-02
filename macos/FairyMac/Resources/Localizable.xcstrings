@@ -10131,6 +10131,7 @@
       }
     },
     "error.code.global_skill_readonly": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10147,6 +10148,7 @@
       }
     },
     "error.code.skill_asset_invalid": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10163,6 +10165,7 @@
       }
     },
     "error.code.skill_companion_file_invalid": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10179,6 +10182,7 @@
       }
     },
     "error.code.skill_contains_credentials": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10195,6 +10199,7 @@
       }
     },
     "error.code.skill_content_invalid": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10211,6 +10216,7 @@
       }
     },
     "error.code.skill_executable_forbidden": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10227,6 +10233,7 @@
       }
     },
     "error.code.skill_invalid_frontmatter": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10243,6 +10250,7 @@
       }
     },
     "error.code.skill_missing_entrypoint": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10259,6 +10267,7 @@
       }
     },
     "error.code.skill_missing_referenced_file": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10275,6 +10284,7 @@
       }
     },
     "error.code.skill_package_too_large": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10291,6 +10301,7 @@
       }
     },
     "error.code.skill_slug_conflict": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10307,6 +10318,7 @@
       }
     },
     "error.code.skill_too_many_entries": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10323,6 +10335,7 @@
       }
     },
     "error.code.skill_uncompressed_too_large": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10339,6 +10352,7 @@
       }
     },
     "error.code.skill_unsafe_archive_entry": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10355,6 +10369,7 @@
       }
     },
     "skill.action.add": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10371,6 +10386,7 @@
       }
     },
     "skill.action.drop_hint": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10387,6 +10403,7 @@
       }
     },
     "skill.action.export_zip": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10403,6 +10420,7 @@
       }
     },
     "skill.action.export_zip_ellipsis": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10419,6 +10437,7 @@
       }
     },
     "skill.action.import": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10435,6 +10454,7 @@
       }
     },
     "skill.action.import_file": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10451,6 +10471,7 @@
       }
     },
     "skill.action.new": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10467,6 +10488,7 @@
       }
     },
     "skill.action.new_ellipsis": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10483,6 +10505,7 @@
       }
     },
     "skill.companion_count_inline": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10499,6 +10522,7 @@
       }
     },
     "skill.conflict.keep_local": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10515,6 +10539,7 @@
       }
     },
     "skill.conflict.message": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10531,6 +10556,7 @@
       }
     },
     "skill.conflict.pull_latest": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10547,6 +10573,7 @@
       }
     },
     "skill.conflict.title": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10563,6 +10590,7 @@
       }
     },
     "skill.delete.message": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10579,6 +10607,7 @@
       }
     },
     "skill.delete.title": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10595,6 +10624,7 @@
       }
     },
     "skill.editor.companion_files": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10611,6 +10641,7 @@
       }
     },
     "skill.editor.companion_files_count": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10627,6 +10658,7 @@
       }
     },
     "skill.editor.create": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10643,6 +10675,7 @@
       }
     },
     "skill.editor.description": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10659,6 +10692,7 @@
       }
     },
     "skill.editor.description_placeholder": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10675,6 +10709,7 @@
       }
     },
     "skill.editor.instructions": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10691,6 +10726,7 @@
       }
     },
     "skill.editor.instructions_placeholder": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10707,6 +10743,7 @@
       }
     },
     "skill.editor.marked_for_removal": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10723,6 +10760,7 @@
       }
     },
     "skill.editor.name": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10739,6 +10777,7 @@
       }
     },
     "skill.editor.name_placeholder": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10754,23 +10793,8 @@
         }
       }
     },
-    "skill.editor.preview_title": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Companion File"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "附属文件预览"
-          }
-        }
-      }
-    },
     "skill.editor.section_basic": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10787,6 +10811,7 @@
       }
     },
     "skill.editor.title_create": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10803,6 +10828,7 @@
       }
     },
     "skill.editor.title_edit": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10819,6 +10845,7 @@
       }
     },
     "skill.editor.undo_remove": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10835,6 +10862,7 @@
       }
     },
     "skill.editor.validation_content_range": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10851,6 +10879,7 @@
       }
     },
     "skill.editor.validation_description_range": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10867,6 +10896,7 @@
       }
     },
     "skill.editor.validation_name_required": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10883,6 +10913,7 @@
       }
     },
     "skill.empty.ios": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10899,6 +10930,7 @@
       }
     },
     "skill.empty.macos": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10915,6 +10947,7 @@
       }
     },
     "skill.error.conflict": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10931,6 +10964,7 @@
       }
     },
     "skill.error.not_found": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10947,6 +10981,7 @@
       }
     },
     "skill.hint.contains_host_paths": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10963,6 +10998,7 @@
       }
     },
     "skill.hint.contains_local_scripts": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10979,6 +11015,7 @@
       }
     },
     "skill.hint.contains_package_install_commands": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -10995,6 +11032,7 @@
       }
     },
     "skill.overwrite.confirm": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11011,6 +11049,7 @@
       }
     },
     "skill.overwrite.message": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11027,6 +11066,7 @@
       }
     },
     "skill.overwrite.title": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11043,6 +11083,7 @@
       }
     },
     "skill.section.title": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11058,71 +11099,8 @@
         }
       }
     },
-    "skill.toast.deleted": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Skill deleted"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已删除技能"
-          }
-        }
-      }
-    },
-    "skill.toast.exported": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Exported {{filename}}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已导出 {{filename}}"
-          }
-        }
-      }
-    },
-    "skill.toast.imported": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Imported \"{{name}}\""
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已导入技能「{{name}}」"
-          }
-        }
-      }
-    },
-    "skill.toast.saved": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Skill saved"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "技能已保存"
-          }
-        }
-      }
-    },
     "tool.field.description": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11139,6 +11117,7 @@
       }
     },
     "tool.field.diff": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11154,7 +11133,59 @@
         }
       }
     },
+    "tool.field.instructions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instructions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指令正文"
+          }
+        }
+      }
+    },
+    "tool.field.package_attachment": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Package Attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入附件"
+          }
+        }
+      }
+    },
+    "tool.field.remove_companion_files": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Companion Files"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除附属文件"
+          }
+        }
+      }
+    },
     "tool.field.skill_name": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11170,7 +11201,59 @@
         }
       }
     },
+    "tool.field.slug": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slug"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标识"
+          }
+        }
+      }
+    },
+    "tool.field.target_skill": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target Skill"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标技能"
+          }
+        }
+      }
+    },
+    "tool.source.skills": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skills"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能"
+          }
+        }
+      }
+    },
     "tool.title.skill_delete": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11187,6 +11270,7 @@
       }
     },
     "tool.title.skill_read": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11203,6 +11287,7 @@
       }
     },
     "tool.title.skill_save": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {

@@ -237,4 +237,89 @@ final class V45SkillsPhase2Tests: XCTestCase {
         XCTAssertEqual(session.bots.map(\.unreadCount), [0, 0], "bot_skills_updated must never trigger unread dots")
         XCTAssertEqual(transport.paths.count, requestsBeforeSSE, "bot_skills_updated must not trigger sidebar/bot refresh")
     }
+
+    @MainActor
+    func testR2DeleteDialogTitleExportCleanupScalarParityAndSharePlist() throws {
+        // [P1-1] Bilingual delete dialog title must interpolate skill name with zero leaked placeholders.
+        let zhTitle = BotDetailSheet.skillDeleteDialogTitle(skillName: "Meeting Notes", locale: "zh-Hans")
+        XCTAssertEqual(zhTitle, "删除技能「Meeting Notes」？")
+        XCTAssertFalse(zhTitle.contains("{{"))
+        XCTAssertFalse(zhTitle.contains("}}"))
+
+        let enTitle = BotDetailSheet.skillDeleteDialogTitle(skillName: "Meeting Notes", locale: "en")
+        XCTAssertEqual(enTitle, #"Delete skill "Meeting Notes"?"#)
+        XCTAssertFalse(enTitle.contains("{{"))
+        XCTAssertFalse(enTitle.contains("}}"))
+
+        XCTAssertFalse(BotDetailSheet.skillDeleteDialogMessage(locale: "zh-Hans").contains("{{"))
+        XCTAssertFalse(BotDetailSheet.skillDeleteDialogMessage(locale: "en").contains("{{"))
+
+        // [P1-2] Export safeName guard + full temp directory idempotent cleanup.
+        XCTAssertEqual(
+            SkillEditorSheet.resolveExportFilename(payloadFilename: "", fallbackSlug: "weekly-notes"),
+            "weekly-notes.zip"
+        )
+        XCTAssertEqual(
+            SkillEditorSheet.resolveExportFilename(payloadFilename: "..", fallbackSlug: ".."),
+            "skill.zip"
+        )
+        XCTAssertEqual(
+            SkillEditorSheet.resolveExportFilename(payloadFilename: ".zip", fallbackSlug: ".\u{0000}"),
+            "skill.zip"
+        )
+        XCTAssertEqual(
+            SkillEditorSheet.resolveExportFilename(payloadFilename: "../../safe-name.zip", fallbackSlug: "x"),
+            "safe-name.zip"
+        )
+
+        let payload = SkillExportPayload(data: Data([0x50, 0x4B, 0x03, 0x04]), filename: ".zip")
+        let staged = try SkillEditorSheet.stageExportZip(payload: payload, fallbackSlug: "weekly-notes")
+        XCTAssertEqual(staged.fileURL.lastPathComponent, "weekly-notes.zip")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.directoryURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.fileURL.path))
+
+        var trackedDir: URL? = staged.directoryURL
+        SkillEditorSheet.cleanupExportDirectory(&trackedDir)
+        XCTAssertNil(trackedDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.directoryURL.path))
+        // Second call is idempotent.
+        SkillEditorSheet.cleanupExportDirectory(&trackedDir)
+        XCTAssertNil(trackedDir)
+
+        // [P1-3] Unicode scalar length parity with Go utf8.RuneCountInString(strings.TrimSpace(...)).
+        let flag = "\u{1F1E8}\u{1F1F3}"
+        let sixFlags = String(repeating: flag, count: 6) // 6 graphemes, 12 scalars
+        let sixtyFiveFlags = String(repeating: flag, count: 65) // 65 graphemes, 130 scalars
+
+        var draft = IOSSkillEditorDraft(
+            name: "  " + String(repeating: "a", count: 128) + "\n",
+            description: "  " + sixFlags + "\n",
+            content: "\n  " + String(repeating: "x", count: SkillValidationBounds.maxContentLength) + "  \n"
+        )
+        XCTAssertEqual(draft.nameCount, 128)
+        XCTAssertFalse(draft.isNameOverLimit)
+        XCTAssertTrue(draft.isNameValid)
+        XCTAssertEqual(draft.descriptionCount, 12)
+        XCTAssertTrue(draft.isDescriptionValid)
+        XCTAssertEqual(draft.contentCount, SkillValidationBounds.maxContentLength)
+        XCTAssertTrue(draft.canSubmit)
+
+        draft.name = sixtyFiveFlags
+        XCTAssertEqual(draft.nameCount, 130)
+        XCTAssertTrue(draft.isNameOverLimit)
+        XCTAssertFalse(draft.isNameValid)
+        XCTAssertFalse(draft.canSubmit)
+
+        // [P2-5] Verify FairyShare Info.plist declares UTImportedTypeDeclarations for .skill.
+        let sharePlistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("FairyShare/Info.plist")
+        let shareData = try Data(contentsOf: sharePlistURL)
+        let sharePlist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: shareData, format: nil) as? [String: Any])
+        let shareImported = try XCTUnwrap(sharePlist["UTImportedTypeDeclarations"] as? [[String: Any]])
+        let skillDecl = try XCTUnwrap(shareImported.first { ($0["UTTypeIdentifier"] as? String) == "com.eloxt.fairy.skill" })
+        let conforms = try XCTUnwrap(skillDecl["UTTypeConformsTo"] as? [String])
+        XCTAssertTrue(conforms.contains("public.zip-archive"))
+    }
 }
