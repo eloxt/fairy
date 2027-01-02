@@ -1284,6 +1284,25 @@ public final class AppSessionController: ObservableObject {
                 userInfo: userInfo.isEmpty ? nil : userInfo
             )
 
+        case .botSkillsUpdated:
+            var userInfo: [AnyHashable: Any] = [:]
+            if let decoded = try? envelope.data?.decode(BotSkillsUpdatedEventData.self) {
+                if !decoded.botID.isEmpty {
+                    userInfo["bot_id"] = decoded.botID
+                }
+                if !decoded.skillID.isEmpty {
+                    userInfo["skill_id"] = decoded.skillID
+                }
+                if !decoded.op.rawValue.isEmpty {
+                    userInfo["op"] = decoded.op.rawValue
+                }
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name("FairyBotSkillsDidUpdate"),
+                object: nil,
+                userInfo: userInfo.isEmpty ? nil : userInfo
+            )
+
         case .accountRevoked:
             Task { await performLocalCleanupOnAuthFailure() }
 
@@ -1452,6 +1471,17 @@ public final class AppSessionController: ObservableObject {
             if let handoff = try? event.payload?.decode(BrowserHandoffDTO.self) {
                 applyIncomingBrowserHandoffUpdate(handoff, botID: handoff.botID)
             }
+            return false
+        case .skill:
+            var userInfo: [AnyHashable: Any] = [:]
+            if let decoded = try? event.payload?.decode(BotSkillsUpdatedEventData.self), !decoded.botID.isEmpty {
+                userInfo["bot_id"] = decoded.botID
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name("FairyBotSkillsDidUpdate"),
+                object: nil,
+                userInfo: userInfo.isEmpty ? nil : userInfo
+            )
             return false
         case .unknown(let raw) where raw.lowercased().contains("run"):
             return true

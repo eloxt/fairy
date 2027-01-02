@@ -294,7 +294,15 @@ public final class ShareViewController: UIViewController {
                     rawName = defaultFilename
                 }
                 let ext = url.pathExtension.lowercased()
-                let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? defaultMIME
+                let mime: String
+                switch ext {
+                case "skill", "zip":
+                    mime = "application/zip"
+                case "md", "markdown":
+                    mime = "text/markdown"
+                default:
+                    mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? defaultMIME
+                }
                 let dest = tempDirectory.appendingPathComponent("\(UUID().uuidString)-\(rawName)", isDirectory: false)
                 do {
                     try FileManager.default.copyItem(at: url, to: dest)
