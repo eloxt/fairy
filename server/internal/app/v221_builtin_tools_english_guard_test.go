@@ -56,13 +56,13 @@ func scanSchemaForCJK(t *testing.T, toolID, path string, node any) {
 // - tool_search references <available_capabilities> (not [可用能力概览])
 // - send_message.final description is self-explanatory
 // - RenderCapabilityOverview emits [Available Capabilities] with 0 CJK
-// - DefaultSystemPromptTemplate matches byte-exact fingerprint (7243 runes, SHA256 prefix e10ca7c0a56f897f)
+// - DefaultSystemPromptTemplate matches byte-exact fingerprint (7637 runes, SHA256 prefix 1f952179d161b3b6)
 func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEnglish(t *testing.T) {
 	val := prompttmpl.ValidateTemplate(prompttmpl.DefaultSystemPromptTemplate)
 	if !val.Valid || len(val.Blockers) != 0 || len(val.Warnings) != 0 {
 		t.Fatalf("DefaultSystemPromptTemplate validation failed: %+v", val)
 	}
-	if val.RuneCount != 7243 || val.SHA256Prefix != "e10ca7c0a56f897f" {
+	if val.RuneCount != 7637 || val.SHA256Prefix != "1f952179d161b3b6" {
 		t.Fatalf("DefaultSystemPromptTemplate fingerprint mismatch: runes=%d sha=%s", val.RuneCount, val.SHA256Prefix)
 	}
 

@@ -157,7 +157,7 @@ func ParseUpload(ctx context.Context, rawFilename string, declaredContentType st
 		return parsePDFAttachment(ctx, filename, shaHex, data)
 	}
 
-	// 3. OOXML Office branch (.docx / .xlsx / .pptx): 5-layer Zip Bomb audit + required XML manifest check only.
+	// 3. OOXML Office (.docx / .xlsx / .pptx) and V4.5 Skill package (.zip / .skill) branch.
 	if bytes.HasPrefix(data, zipMagic) {
 		switch ext {
 		case ".docx":
@@ -166,6 +166,8 @@ func ParseUpload(ctx context.Context, rawFilename string, declaredContentType st
 			return parseOfficeAttachment(ctx, filename, shaHex, data, protocol.AttachmentMIMEXLSX, []string{"[Content_Types].xml", "xl/workbook.xml"}, "Excel (.xlsx)")
 		case ".pptx":
 			return parseOfficeAttachment(ctx, filename, shaHex, data, protocol.AttachmentMIMEPPTX, []string{"[Content_Types].xml", "ppt/presentation.xml"}, "PowerPoint (.pptx)")
+		case ".zip", ".skill":
+			return parseSkillArchiveAttachment(ctx, filename, shaHex, data)
 		default:
 			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 .docx、.xlsx 或 .pptx 格式的办公文档")
 		}

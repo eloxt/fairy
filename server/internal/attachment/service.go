@@ -94,7 +94,34 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 // attached row scoped to (userID, botID) without a 24h pending expiration. Used by server-side tools
 // such as email_download_attachment so attachment_read / attachment_search can inspect the saved file immediately.
 func (s *Service) SaveInternalAttached(ctx context.Context, userID, botID, filename, declaredContentType string, data []byte) (protocol.AttachmentDTO, error) {
-	return s.saveAttachment(ctx, userID, botID, filename, declaredContentType, data, protocol.AttachmentStatusAttached, nil, s.now())
+	created, err := s.saveAttachmentRow(ctx, userID, botID, filename, declaredContentType, data, protocol.AttachmentStatusAttached, nil, s.now())
+	if err != nil {
+		return protocol.AttachmentDTO{}, err
+	}
+	return created.ToDTO(), nil
+}
+
+// SaveSkillAssetAttachment materializes a skill binary template asset into an attached conversation attachment
+// scoped to (userID, botID) so attachment_read / attachment_search can inspect it directly.
+func (s *Service) SaveSkillAssetAttachment(ctx context.Context, userID, botID, filename, mimeType string, data []byte) (store.Attachment, error) {
+	return s.saveAttachmentRow(ctx, userID, botID, filename, mimeType, data, protocol.AttachmentStatusAttached, nil, s.now())
+}
+
+// ReadAttachmentBytes verifies ownership and reads the full raw attachment bytes (bounded by MaxDocumentAttachmentBytes).
+func (s *Service) ReadAttachmentBytes(ctx context.Context, userID, attachmentID string) (store.Attachment, []byte, error) {
+	att, rc, err := s.GetContent(ctx, userID, attachmentID)
+	if err != nil {
+		return store.Attachment{}, nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, protocol.MaxDocumentAttachmentBytes+1))
+	if err != nil {
+		return store.Attachment{}, nil, fmt.Errorf("read attachment content: %w", err)
+	}
+	if int64(len(data)) > protocol.MaxDocumentAttachmentBytes {
+		return store.Attachment{}, nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "attachment exceeds maximum allowed size")
+	}
+	return att, data, nil
 }
 
 func (s *Service) saveAttachment(
@@ -105,16 +132,31 @@ func (s *Service) saveAttachment(
 	expiresAt *time.Time,
 	now time.Time,
 ) (protocol.AttachmentDTO, error) {
+	created, err := s.saveAttachmentRow(ctx, userID, botID, filename, declaredContentType, data, status, expiresAt, now)
+	if err != nil {
+		return protocol.AttachmentDTO{}, err
+	}
+	return created.ToDTO(), nil
+}
+
+func (s *Service) saveAttachmentRow(
+	ctx context.Context,
+	userID, botID, filename, declaredContentType string,
+	data []byte,
+	status protocol.AttachmentStatus,
+	expiresAt *time.Time,
+	now time.Time,
+) (store.Attachment, error) {
 	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AttachmentDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+			return store.Attachment{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
 		}
-		return protocol.AttachmentDTO{}, err
+		return store.Attachment{}, err
 	}
 
 	parsed, err := ParseUpload(ctx, filename, declaredContentType, data)
 	if err != nil {
-		return protocol.AttachmentDTO{}, err
+		return store.Attachment{}, err
 	}
 
 	attID := uuid.NewString()
@@ -128,7 +170,7 @@ func (s *Service) saveAttachment(
 
 	primaryRef, err := s.router.PutNew(ctx, userID, attID, now, data)
 	if err != nil {
-		return protocol.AttachmentDTO{}, fmt.Errorf("persist attachment blob: %w", err)
+		return store.Attachment{}, fmt.Errorf("persist attachment blob: %w", err)
 	}
 	writtenRefs = append(writtenRefs, primaryRef)
 
@@ -140,7 +182,7 @@ func (s *Service) saveAttachment(
 		pageRef, pErr := s.router.PutScannedPage(ctx, primaryRef, userID, attID, idx+1, now, pageJPG)
 		if pErr != nil {
 			cleanupBlobs()
-			return protocol.AttachmentDTO{}, fmt.Errorf("persist scanned pdf page blob: %w", pErr)
+			return store.Attachment{}, fmt.Errorf("persist scanned pdf page blob: %w", pErr)
 		}
 		writtenRefs = append(writtenRefs, pageRef)
 		scannedKeys = append(scannedKeys, pageRef.Key)
@@ -180,9 +222,9 @@ func (s *Service) saveAttachment(
 	})
 	if err != nil {
 		cleanupBlobs()
-		return protocol.AttachmentDTO{}, err
+		return store.Attachment{}, err
 	}
-	return created.ToDTO(), nil
+	return created, nil
 }
 
 // DeletePending deletes an unattached pending attachment belonging to userID and deletes its physical blobs.

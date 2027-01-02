@@ -707,6 +707,19 @@ func (s *Service) ResolveEffectiveSkillsForBot(
 	return merged, nil
 }
 
+// ResolveSkillsBlockForTurn resolves effective active skills for a chat turn and returns the
+// rendered L1 <available_skills> block along with the active skill count.
+func (s *Service) ResolveSkillsBlockForTurn(ctx context.Context, userID, botID, currentUserMessage string) (string, int, error) {
+	effective, err := s.ResolveEffectiveSkillsForBot(ctx, userID, botID, currentUserMessage)
+	if err != nil {
+		return "", 0, err
+	}
+	if len(effective) == 0 {
+		return "", 0, nil
+	}
+	return RenderAvailableSkillsBlock(effective), len(effective), nil
+}
+
 func skillScopeRank(scope protocol.SkillScope) int {
 	if scope == protocol.SkillScopeBot {
 		return 0
@@ -732,14 +745,14 @@ func isExplicitlyMentioned(lowerMsg string, sk store.Skill) bool {
 const ClearingAvailableSkillsBlock = "<available_skills>\nNo active skills are enabled for this assistant.\n</available_skills>"
 
 // RenderAvailableSkillsBlock renders the deterministic pure-English L1 <available_skills> block
-// (capped at 40 entries, 120-rune single-line descriptions).
+// aligned with V4.5 PRD §4.1 (capped at 40 entries, 120-rune single-line descriptions).
 func RenderAvailableSkillsBlock(effective []EffectiveSkill) string {
 	if len(effective) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("<available_skills>\n")
-	b.WriteString("Call skill_read(slug) before executing a matching skill to load its full instructions.\n")
+	b.WriteString("Active skills for this assistant. When the user's request matches a skill below (or names /<slug>), call skill_read(skill=\"<slug>\") BEFORE answering or acting so you follow its exact workflow; never guess a skill's instructions.\n")
 
 	limit := len(effective)
 	if limit > protocol.SkillL1IndexMaxItems {
@@ -747,22 +760,24 @@ func RenderAvailableSkillsBlock(effective []EffectiveSkill) string {
 	}
 	for i := 0; i < limit; i++ {
 		es := effective[i]
+		name := collapseSingleLine(es.Skill.Name, protocol.SkillMaxNameRunes)
 		desc := collapseSingleLine(es.Skill.Description, protocol.SkillL1DescriptionMaxRunes)
 		b.WriteString("- ")
 		b.WriteString(es.Skill.Slug)
 		b.WriteString(" (")
-		b.WriteString(string(es.Skill.Scope))
-		b.WriteString("): ")
-		b.WriteString(desc)
+		b.WriteString(fmt.Sprintf("%q", name))
+		b.WriteString(")")
 		totalCompanion := len(es.Skill.Files) + es.AssetCount
 		if totalCompanion > 0 {
 			b.WriteString(fmt.Sprintf(" [%d files]", totalCompanion))
 		}
+		b.WriteString(": ")
+		b.WriteString(desc)
 		b.WriteByte('\n')
 	}
 	if len(effective) > protocol.SkillL1IndexMaxItems {
 		overflow := len(effective) - protocol.SkillL1IndexMaxItems
-		b.WriteString(fmt.Sprintf("(%d more skills omitted; call skill_read(query=...) to search all skills.)\n", overflow))
+		b.WriteString(fmt.Sprintf("(+ %d more active skills omitted from preview; call skill_read(query=\"<keywords>\") to search all active skills.)\n", overflow))
 	}
 	b.WriteString("</available_skills>")
 	return b.String()

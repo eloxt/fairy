@@ -168,6 +168,8 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			CapsuleMode:     agent.CapsuleModeHidden,
 			RunningLabel:    fmt.Sprintf(httpx.LocaleText(ctx, "正在读取 %s…", "Reading %s…"), label),
 			ActionLabel:     fmt.Sprintf(httpx.LocaleText(ctx, "读取了 %s", "Read %s"), label),
+			TaintsWeb:       true,
+			TaintedOrigin:   label,
 		}, nil
 
 	default:

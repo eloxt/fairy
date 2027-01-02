@@ -421,7 +421,7 @@ func TestExportImportLosslessRoundTripAndServiceRules(t *testing.T) {
 		}
 	}
 	rendered := RenderAvailableSkillsBlock(manyEffective)
-	if !strings.Contains(rendered, "(5 more skills omitted; call skill_read(query=...) to search all skills.)") {
+	if !strings.Contains(rendered, `(+ 5 more active skills omitted from preview; call skill_read(query="<keywords>") to search all active skills.)`) {
 		t.Fatalf("expected overflow footer in rendered block:\n%s", rendered)
 	}
 }

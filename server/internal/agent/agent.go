@@ -640,6 +640,11 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				requiredIDs = append(requiredIDs, id)
 			}
 		}
+		for _, id := range BuiltinSkillReadToolIDs() {
+			if loadedSet[id] || usedInTurn[id] {
+				requiredIDs = append(requiredIDs, id)
+			}
+		}
 		defs, activeIDs, _, _ := catalog.EnforceActiveToolsWithPriority(loadedTools, requiredIDs, usedInTurn, maxActiveTools)
 		if !sendMessageMode {
 			filteredDefs := make([]llm.ToolDefinition, 0, len(defs))
@@ -1128,7 +1133,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		sendSchema := SendMessageToolDefinition().InputSchema
 		allOthersSilentHousekeeping := true
 		for _, idx := range otherIndices {
-			if !isSilentHousekeepingTool(normCalls[idx].Name) {
+			name := normCalls[idx].Name
+			if !isSilentHousekeepingTool(name) {
+				allOthersSilentHousekeeping = false
+				break
+			}
+			if taintedByWeb && isSensitiveToolUnderWebTaint(name, false, ToolDescriptor{}, ToolCallInspection{}) {
 				allOthersSilentHousekeeping = false
 				break
 			}
@@ -1491,7 +1501,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			// V2.11: Server NEVER synthesizes tool-type Shimmer statuses; only model-emitted <fairy_status> drives SSEEventStatus.
-			suppressToolSSE := tc.Name == ToolNameSendMessage || tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "ui_chart" || tc.Name == "ui_widget" || tc.Name == ToolNameSearchConversations
+			suppressToolSSE := tc.Name == ToolNameSendMessage || tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "ui_chart" || tc.Name == "ui_widget" || tc.Name == ToolNameSearchConversations || tc.Name == ToolNameSkillRead || tc.Name == ToolNameSkillSave || tc.Name == ToolNameSkillDelete
 			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
@@ -2628,7 +2638,8 @@ func isSensitiveToolUnderWebTaint(toolName string, hasDesc bool, desc ToolDescri
 	case "shell_exec", "shell_kill", "file_write", "file_edit", "open_resource",
 		"clipboard_write", "email_send", "browser_upload_file",
 		"schedule_create", "schedule_update", "schedule_delete",
-		"email_automation_create", "email_automation_update", "email_automation_delete":
+		"email_automation_create", "email_automation_update", "email_automation_delete",
+		ToolNameSkillSave, ToolNameSkillDelete:
 		return true
 	case "approval_decide":
 		return false
@@ -2654,7 +2665,7 @@ func isSensitiveToolUnderWebTaint(toolName string, hasDesc bool, desc ToolDescri
 // Read/search/external/client/approval/question/rich-UI tools MUST NEVER be added here.
 func isSilentHousekeepingTool(name string) bool {
 	switch name {
-	case "memory_upsert", "memory_forget":
+	case "memory_upsert", "memory_forget", ToolNameSkillSave, ToolNameSkillDelete:
 		return true
 	default:
 		return false

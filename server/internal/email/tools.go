@@ -912,6 +912,8 @@ func (p *ToolProvider) execRead(ctx context.Context, execCtx agent.ExecutionCont
 		Content:          strings.TrimSpace(buf.String()),
 		Summary:          "Read email",
 		Skip3070Truncate: true,
+		TaintsWeb:        true,
+		TaintedOrigin:    "email:" + acct.EmailAddress,
 	}, nil
 }
 

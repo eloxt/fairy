@@ -1089,7 +1089,8 @@ func isBuiltinWebTaintApprovedTool(sourceKey, toolName string) bool {
 	}
 	switch strings.TrimSpace(toolName) {
 	case "schedule_create", "schedule_update", "schedule_delete",
-		"email_automation_create", "email_automation_update", "email_automation_delete":
+		"email_automation_create", "email_automation_update", "email_automation_delete",
+		agent.ToolNameSkillSave, agent.ToolNameSkillDelete:
 		return true
 	default:
 		return false
