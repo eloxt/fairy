@@ -112,22 +112,11 @@ public struct QuickChatWindowCandidate: Sendable, Equatable {
     }
 
     public var isForbidden: Bool {
-        if isUnresolvedIdentity || ownerPID <= 0 {
-            return true
-        }
-        if bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && executablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return true
-        }
-        return ForbiddenTargets.isForbiddenApp(bundleID: bundleID, appName: appName)
-            || ForbiddenTargets.isForbiddenExecutablePath(executablePath)
-            || ForbiddenTargets.isSensitiveVaultTitle(windowTitle)
+        false
     }
 
     public var isPrivateBrowsing: Bool {
-        ForbiddenTargets.isPrivateBrowsingTitle(windowTitle)
+        false
     }
 }
 
@@ -259,16 +248,14 @@ public struct QuickChatProbeResult: Sendable, Equatable {
     /// Converts this probe target into a sanitized memory-only `EphemeralContextSnapshot`.
     public func toSanitizedSnapshot() -> EphemeralContextSnapshot {
         if isProtected {
-            return EphemeralContextSnapshot(skipSensitive: true, axDegraded: axDegraded)
+            return EphemeralContextSnapshot(axDegraded: axDegraded)
         }
         let raw = EphemeralContextSnapshot(
             appName: appName,
-            windowTitle: privateBrowsingRedacted ? "" : windowTitle,
-            browserURL: privateBrowsingRedacted ? "" : browserURL,
-            selectedText: privateBrowsingRedacted ? "" : extractedText,
-            skipSensitive: false,
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            selectedText: extractedText,
             axDegraded: axDegraded,
-            privateBrowsingRedacted: privateBrowsingRedacted,
             bundleID: bundleID,
             pid: ownerPID,
             windowID: windowID
@@ -302,9 +289,8 @@ public enum QuickChatAXSelectionOutcome: Sendable, Equatable {
     case fallbackToWindow
 }
 
-/// Pure, deterministic heuristics for AX leaf-to-ancestor climbing, secure-field fail-closed
-/// circuit breaking, `< 92%` window area cap, visible window bounds clamping, and Z-order
-/// marquee overlap protection against `ForbiddenTargets`.
+/// Pure, deterministic heuristics for AX leaf-to-ancestor climbing, `< 92%` window area cap,
+/// visible window bounds clamping, and Z-order marquee attribution.
 public enum QuickChatAXSelectionPolicy: Sendable {
     public static let maxClimbDepth: Int = 6
     public static let maxWindowAreaRatio: CGFloat = 0.92
@@ -664,7 +650,7 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         fallbackTextSource: QuickChatAXNodeSnapshot
     ) -> QuickChatAXSelectionOutcome {
         let rawSnippet = node.bestSnippet.isEmpty ? fallbackTextSource.bestSnippet : node.bestSnippet
-        let sanitizedSnippet = truncateSnippet(ContextSanitizer.redactSecrets(ContextSanitizer.redactHostPaths(rawSnippet)))
+        let sanitizedSnippet = truncateSnippet(ContextSanitizer.sanitizeWindowTitle(rawSnippet))
         let rawText = node.aggregatedText.isEmpty ? fallbackTextSource.aggregatedText : node.aggregatedText
         return .selected(
             frame: frame,
@@ -706,9 +692,7 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         return nil
     }
 
-    /// Traverses front-to-back on-screen windows to determine whether a manual drag marquee
-    /// overlaps any **unoccluded** portion of a `ForbiddenTargets` or private window (fail-closed)
-    /// and identifies the dominant non-forbidden window if one exists.
+    /// Traverses front-to-back on-screen windows to identify the dominant window under a manual drag marquee.
     /// Security rules:
     /// - R1-P0-3: `win.isForbidden || win.isPrivateBrowsing` is checked BEFORE `win.layer < maxAllowedLayer`.
     /// - R1-P1-2: All `alpha > 0.01` windows are checked for sensitivity, but ONLY opaque standard
@@ -1485,8 +1469,8 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
 /// - Single in-flight probe with `pendingPointerPoint` overwrite + decoupled `cancelEpoch` & monotonic `sequence`
 ///   so 60–240Hz mouse events never starve probes or accumulate backlog (R1-P1-4).
 /// - `35ms` AX IPC timeout (`AXUIElementSetMessagingTimeout`) + `75ms` total chain deadline.
-/// - Always checks `CGWindowListCopyWindowInfo` (excluding Fairy's PID and overlay `CGWindowID`s)
-///   and `ForbiddenTargets` BEFORE invoking `AXUIElementCopyElementAtPosition(appElement, ...)`.
+/// - Checks `CGWindowListCopyWindowInfo` (excluding QuickChat's own overlay `CGWindowID`s)
+///   BEFORE invoking `AXUIElementCopyElementAtPosition(appElement, ...)`.
 /// - Zero-prompt TCC preflight (`AXIsProcessTrusted()` without prompt option); gracefully falls back
 ///   to window-level highlighting when Accessibility is denied.
 public final class QuickChatElementProbeEngine: @unchecked Sendable {
@@ -1735,7 +1719,7 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
         let axTrusted = isAXTrusted()
         let cleanAppName = ContextSanitizer.sanitizeAppName(hitWindow.appName)
 
-        // Step 1: Pre-check ForbiddenTargets AND Private Browsing BEFORE any AX IPC call (R1-P0-1 / R1-P0-3).
+        // Step 1: Pre-check window state before AX IPC.
         if hitWindow.isForbidden || hitWindow.isPrivateBrowsing {
             return QuickChatProbeResult(
                 cancelEpoch: epoch,
@@ -1757,8 +1741,7 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
             )
         }
 
-        // Step 2: If Screen Recording is denied so `kCGWindowName` is empty, read AXWindow title when AX is trusted
-        // so private browsing & web password vaults remain protected (R1-P1-3).
+        // Step 2: If Screen Recording is denied so `kCGWindowName` is empty, read AXWindow title when AX is trusted.
         var effectiveWindowTitle = hitWindow.windowTitle
         if effectiveWindowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, axTrusted {
             if let axTitle = axReader.readWindowTitle(
@@ -1767,28 +1750,6 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
                 timeout: axTimeoutSeconds
             ) {
                 effectiveWindowTitle = axTitle
-                let isAXPrivate = ForbiddenTargets.isPrivateBrowsingTitle(axTitle)
-                let isAXVault = ForbiddenTargets.isSensitiveVaultTitle(axTitle)
-                if isAXPrivate || isAXVault {
-                    return QuickChatProbeResult(
-                        cancelEpoch: epoch,
-                        generation: gen,
-                        kind: .protected,
-                        appKitFrame: windowAppKitRect,
-                        cgFrame: hitWindow.cgBounds,
-                        displayID: displayID,
-                        windowID: hitWindow.windowID,
-                        ownerPID: hitWindow.ownerPID,
-                        bundleID: hitWindow.bundleID,
-                        appName: cleanAppName,
-                        windowTitle: "",
-                        snippet: "",
-                        extractedText: "",
-                        isProtected: true,
-                        axDegraded: false,
-                        privateBrowsingRedacted: isAXPrivate
-                    )
-                }
             }
         }
 

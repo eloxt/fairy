@@ -380,11 +380,7 @@ private final class LiveAXProbeSession: AXProbeSession {
 /// Privacy & TCC guarantees:
 /// - Never invokes prompt-triggering Accessibility APIs; only calls zero-side-effect
 ///   `AXIsProcessTrusted()`.
-/// - Checks `ForbiddenTargets` on `NSWorkspace` identity BEFORE calling
-///   `CGWindowListCopyWindowInfo` or any AX API.
 /// - Silently degrades to an L0 app chip when Accessibility is not granted.
-/// - Atomically captures the focused `AXUIElement` once and fails closed whenever role
-///   or subrole reads error/timeout or indicate a secure password field.
 /// - Clamps every AX IPC hop against the remaining 80ms budget and runs blocking IPC on
 ///   a dedicated `DispatchQueue` with a lock-guarded single-shot continuation timer so
 ///   asynchronous callers return strictly within budget even if target IPC hangs.
@@ -475,16 +471,11 @@ public final class ContextProbeService: Sendable {
         guard let identity = identityProvider() else {
             return .empty
         }
-        // Check ForbiddenTargets BEFORE any CGWindowListCopyWindowInfo or AX IPC call.
-        if ForbiddenTargets.isForbiddenApp(bundleID: identity.bundleID, appName: identity.appName) {
-            return EphemeralContextSnapshot(skipSensitive: true)
-        }
         return completeProbe(for: identity, deadline: deadline)
     }
 
     /// Asynchronously probes the foreground application with a true hard deadline (`<= 80ms`):
-    /// 1. Samples `NSWorkspace` identity on `@MainActor` and enforces `ForbiddenTargets`
-    ///    immediately before touching `CGWindowListCopyWindowInfo` or AX IPC.
+    /// 1. Samples `NSWorkspace` identity on `@MainActor`.
     /// 2. Dispatches blocking window/AX IPC onto a dedicated `DispatchQueue` outside the
     ///    Swift cooperative thread pool.
     /// 3. Races completion against an `OSAllocatedUnfairLock`-guarded single-shot
@@ -503,11 +494,6 @@ public final class ContextProbeService: Sendable {
 
         guard let identity else {
             return .empty
-        }
-
-        // Reject forbidden apps immediately before touching CGWindowListCopyWindowInfo or AX.
-        if ForbiddenTargets.isForbiddenApp(bundleID: identity.bundleID, appName: identity.appName) {
-            return EphemeralContextSnapshot(skipSensitive: true)
         }
 
         let fallbackSnapshot = makeDegradedL0Snapshot(identity: identity, windowID: 0)
@@ -575,33 +561,6 @@ public final class ContextProbeService: Sendable {
             windowTitle = topWindow.fallbackWindowTitle
         }
 
-        // Password-vault title gate: drop all fields including app chip.
-        if ForbiddenTargets.isSensitiveVaultTitle(windowTitle)
-            || ForbiddenTargets.isSensitiveVaultTitle(topWindow.fallbackWindowTitle)
-        {
-            return EphemeralContextSnapshot(skipSensitive: true)
-        }
-
-        // Private/incognito browsing gate: keep app chip only, never read URL or selection.
-        if ForbiddenTargets.isPrivateBrowsingTitle(windowTitle)
-            || ForbiddenTargets.isPrivateBrowsingTitle(topWindow.fallbackWindowTitle)
-        {
-            return ContextSanitizer.sanitize(
-                snapshot: EphemeralContextSnapshot(
-                    appName: identity.appName,
-                    windowTitle: "",
-                    browserURL: "",
-                    selectedText: "",
-                    skipSensitive: false,
-                    axDegraded: false,
-                    privateBrowsingRedacted: true,
-                    bundleID: identity.bundleID,
-                    pid: identity.pid,
-                    windowID: topWindow.windowID
-                )
-            )
-        }
-
         // L2: Browser URL (11+ major browsers) with per-hop budget clamping.
         var browserURL = ""
         if Self.isBrowserBundleID(identity.bundleID),
@@ -614,7 +573,7 @@ public final class ContextProbeService: Sendable {
             ) ?? ""
         }
 
-        // L3: Atomic focused UI element selection with fail-closed secure-field check.
+        // L3: Atomic focused UI element selection.
         var selectedText = ""
         if let acquireTimeout = clampedHopTimeout(until: deadline),
            session.acquireFocusedElement(timeout: acquireTimeout)
@@ -627,9 +586,7 @@ public final class ContextProbeService: Sendable {
             windowTitle: windowTitle,
             browserURL: browserURL,
             selectedText: selectedText,
-            skipSensitive: false,
             axDegraded: false,
-            privateBrowsingRedacted: false,
             bundleID: identity.bundleID,
             pid: identity.pid,
             windowID: topWindow.windowID
@@ -701,9 +658,7 @@ public final class ContextProbeService: Sendable {
                 windowTitle: "",
                 browserURL: "",
                 selectedText: "",
-                skipSensitive: false,
                 axDegraded: true,
-                privateBrowsingRedacted: false,
                 bundleID: identity.bundleID,
                 pid: identity.pid,
                 windowID: windowID

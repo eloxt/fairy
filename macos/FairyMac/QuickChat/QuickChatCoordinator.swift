@@ -83,12 +83,12 @@ public struct QuickChatPickedSelection: Equatable {
 /// Orchestrates QuickChat V2.0's four-stage interactive flow:
 /// - **Stage 1 (`QuickChatPickerOverlayController` + `QuickChatElementProbeEngine`)**:
 ///   Multi-screen cursor picker with `28×28pt` static 3D Bot sprite, pure-neutral highlight + Liquid Glass chip,
-///   click element pick, `>= 5pt` drag marquee with `ForbiddenTargets` overlap circuit breaker,
+///   click element pick, `>= 5pt` drag marquee with primary window attribution,
 ///   and pure keyboard direct-type escape hatch.
 /// - **Stage 2 (`QuickChatFloatingPanelController.capsule`)**:
 ///   Smart screen-clamped native Liquid Glass single-line input capsule with background async cropped
-///   `ScreenCaptureService.CaptureMode.rect(...)` (0ms typing latency, excluding all Fairy overlays,
-///   governed strictly by macOS TCC + `ForbiddenTargets` — never blocked by AI-tool `allowScreenCapture`
+///   `ScreenCaptureService.CaptureMode.rect(...)` (0ms typing latency, excluding QuickChat overlays,
+///   governed strictly by macOS TCC — never blocked by AI-tool `allowScreenCapture`
 ///   or legacy `quickChatAutoContext`), `150ms` blur grace + `holdOpen`, outside-click dismiss → Stage 4.
 /// - **Stage 3 (`QuickChatFloatingPanelController.miniChat`)**:
 ///   Smooth morph to persistent resizable `420×540pt` floating AppKit mini chat (`MessageScrollController` +
@@ -346,13 +346,12 @@ public final class QuickChatCoordinator {
             }
             let rawSnapshot: EphemeralContextSnapshot
             if validation.isProtected {
-                rawSnapshot = EphemeralContextSnapshot(skipSensitive: true, axDegraded: !isAXTrustedProvider())
+                rawSnapshot = EphemeralContextSnapshot(axDegraded: !isAXTrustedProvider())
             } else if let win = primaryWin {
                 rawSnapshot = ContextSanitizer.sanitize(
                     snapshot: EphemeralContextSnapshot(
                         appName: win.appName,
                         windowTitle: win.windowTitle,
-                        skipSensitive: false,
                         axDegraded: !isAXTrustedProvider(),
                         bundleID: win.bundleID,
                         pid: win.ownerPID,
@@ -429,7 +428,7 @@ public final class QuickChatCoordinator {
             if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 excludedSet.insert(CGWindowID(floatingPanelController.panel.windowNumber))
             }
-            if !selection.isProtected && !selection.snapshot.privateBrowsingRedacted {
+            if !selection.isProtected {
                 startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(excludedSet))
             }
             return
@@ -472,7 +471,6 @@ public final class QuickChatCoordinator {
         let visibleFrame = activeScreenVisibleFrameProvider(anchorPoint)
         let shouldCapture = (selection != nil)
             && !(selection?.isProtected ?? true)
-            && !(selection?.snapshot.privateBrowsingRedacted ?? false)
         let contextDisplay = selection.map {
             makeContextDisplay(for: $0, screenshot: nil, isCapturing: shouldCapture)
         }
@@ -489,7 +487,7 @@ public final class QuickChatCoordinator {
 
         installStage2DismissMonitorsIfNeeded()
 
-        if let selection, !selection.isProtected, !selection.snapshot.privateBrowsingRedacted {
+        if let selection, !selection.isProtected {
             var allExcluded = Set(excludedWindowIDs)
             if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 allExcluded.insert(CGWindowID(floatingPanelController.panel.windowNumber))
@@ -741,15 +739,14 @@ public final class QuickChatCoordinator {
     // MARK: - Background Region Capture (User-Initiated TCC Only)
 
     /// Captures the picked element or drag marquee asynchronously in the background.
-    /// Critical permission rule (PRD / Spec §2.2):
+    /// Critical permission rule:
     /// User-initiated Stage 1 picks are governed ONLY by macOS TCC (`CGPreflightScreenCaptureAccess`)
-    /// and `ForbiddenTargets` / `AXSecureTextField` — NEVER blocked by `allowScreenCapture` or `quickChatAutoContext`!
+    /// — NEVER blocked by `allowScreenCapture` or `quickChatAutoContext`!
     private func startBackgroundRegionCapture(
         for selection: QuickChatPickedSelection,
         excludingWindowIDs: [CGWindowID]
     ) {
-        // R1-P0-1 secondary defense: never capture protected or private-browsing windows.
-        guard !selection.isProtected, !selection.snapshot.privateBrowsingRedacted else { return }
+        guard !selection.isProtected else { return }
         guard isScreenRecordingGrantedProvider() else {
             return
         }
@@ -810,8 +807,7 @@ public final class QuickChatCoordinator {
 
     public func buildOutboundEphemeralContext() -> QuickChatEphemeralContextDTO? {
         guard let selection = activeSelection,
-              !selection.isProtected,
-              !selection.snapshot.privateBrowsingRedacted
+              !selection.isProtected
         else { return nil }
         let snap = selection.snapshot
         let screenshotB64 = capturedScreenshot.flatMap { $0.data.isEmpty ? nil : $0.data.base64EncodedString() }
@@ -830,8 +826,7 @@ public final class QuickChatCoordinator {
 
     public func buildSourceBadgeForCurrentSelection(botID: String? = nil) -> EphemeralMessageSourceBadge? {
         guard let selection = activeSelection,
-              !selection.isProtected,
-              !selection.snapshot.privateBrowsingRedacted
+              !selection.isProtected
         else { return nil }
         let snap = selection.snapshot
         let thumbPNG = selection.isCustomRegion ? makeSmallBadgeThumbnailPNG(from: capturedScreenshot?.thumbnailImage) : nil

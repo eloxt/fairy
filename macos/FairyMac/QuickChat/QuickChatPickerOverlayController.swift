@@ -728,7 +728,7 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
 /// Manages one borderless transparent `NSPanel` per active `NSScreen` for QuickChat V2.0 Stage 1:
 /// - Tracks pointer across displays at 60–120Hz with a `28×28pt` static 3D Bot avatar (`BotAvatarMacStaticCache`, 0 `MTKView`)
 /// - Coordinates with `QuickChatElementProbeEngine` for live AX/window highlighting + Liquid Glass chip
-/// - Handles single-click element pick, `>= 5pt` manual drag marquee with `ForbiddenTargets` overlap guard,
+/// - Handles single-click element pick, `>= 5pt` manual drag marquee,
 ///   pure keyboard direct-type escape hatch, and `Esc` / right-click cancel.
 /// - Preserves locked selection outline (`ignoresMouseEvents = true`) with docked 3D Bot sprite during Stage 2.
 @MainActor

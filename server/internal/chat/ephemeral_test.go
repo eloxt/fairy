@@ -76,21 +76,22 @@ func TestSendMessageEphemeralContextInjectedAndNeverPersisted(t *testing.T) {
 	mu.Unlock()
 
 	foundBlock := false
+	foundPathAndQuery := false
 	foundImg := false
 	for _, m := range req0.Messages {
 		if strings.Contains(m.Content, secretMarker) {
 			foundBlock = true
 		}
-		if strings.Contains(m.Content, "secretuser") || strings.Contains(m.Content, "do_not_leak") {
-			t.Fatalf("sensitive host path or URL token leaked to LLM: %q", m.Content)
+		if strings.Contains(m.Content, "/Users/secretuser/work/fairy") && strings.Contains(m.Content, "token=do_not_leak") {
+			foundPathAndQuery = true
 		}
 		for _, p := range m.Parts {
 			if p.Type == llm.ContentPartText {
 				if strings.Contains(p.Text, secretMarker) {
 					foundBlock = true
 				}
-				if strings.Contains(p.Text, "secretuser") || strings.Contains(p.Text, "do_not_leak") {
-					t.Fatalf("sensitive host path or URL token leaked in parts: %q", p.Text)
+				if strings.Contains(p.Text, "/Users/secretuser/work/fairy") && strings.Contains(p.Text, "token=do_not_leak") {
+					foundPathAndQuery = true
 				}
 			}
 			if p.Type == llm.ContentPartImage && p.MIMEType == "image/jpeg" {
@@ -98,8 +99,8 @@ func TestSendMessageEphemeralContextInjectedAndNeverPersisted(t *testing.T) {
 			}
 		}
 	}
-	if !foundBlock || !foundImg {
-		t.Fatalf("expected LLM to receive both ephemeral text block and screenshot image, foundBlock=%v foundImg=%v", foundBlock, foundImg)
+	if !foundBlock || !foundPathAndQuery || !foundImg {
+		t.Fatalf("expected LLM to receive verbatim ephemeral text block (including path & URL params) and screenshot image, foundBlock=%v foundPathAndQuery=%v foundImg=%v", foundBlock, foundPathAndQuery, foundImg)
 	}
 
 	// 2. Verify ZERO bytes of ephemeral context were persisted to messages, attachments, or memories
