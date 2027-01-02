@@ -516,6 +516,8 @@ export const messages = {
     'skills.err.skill_slug_conflict': '已存在同名技能（标识重复）。',
     'skills.err.conflict': '技能已被其他会话或设备更新，请先确认最新版本。',
     'skills.err.unsupportedFile': '仅支持 SKILL.md、.md、.markdown、.zip 或 .skill 文件。',
+    'skills.err.invalidSlug': '标识仅支持小写字母、数字开头，允许 . _ -，最多 64 位。',
+    'skills.err.nameTooLong': '名称最多 128 字。',
   },
   en: {
     appName: 'Fairy',
@@ -1007,7 +1009,7 @@ export const messages = {
     'skills.deleteDesc': 'Delete "{name}"? It will be removed from all assistants immediately and all companion files will be permanently deleted.',
     'skills.deleteConfirm': 'Delete',
     'skills.conflictTitle': 'Skill Updated Elsewhere',
-    'skills.conflictDesc': 'The server version is now v{version}. Keep your local draft rebased on v{version}, or pull the latest server content.',
+    'skills.conflictDesc': 'The server version is now v{version}. Keep your local draft rebased on the latest version, or pull the latest server content.',
     'skills.conflictKeepLocal': 'Keep local draft (on v{version})',
     'skills.conflictPullLatest': 'Pull latest content',
     'skills.conflictPulledToast': 'Loaded latest server version v{version}',
@@ -1032,6 +1034,8 @@ export const messages = {
     'skills.err.skill_slug_conflict': 'A skill with this identifier already exists.',
     'skills.err.conflict': 'This skill was updated elsewhere. Review the latest version before saving.',
     'skills.err.unsupportedFile': 'Only SKILL.md, .md, .markdown, .zip, or .skill files are supported.',
+    'skills.err.invalidSlug': 'Slug must start with a lowercase letter or digit and use only a-z, 0-9, ., _, - (max 64 chars).',
+    'skills.err.nameTooLong': 'Name must be at most 128 characters.',
   },
 } as const;
 

@@ -206,7 +206,7 @@ export function AdminShell({
         </div>
       </header>
 
-      {/* Mobile Sticky Horizontal Scrollable 5-Tab Bar (< 768px, NO bottom tab bar) */}
+      {/* Mobile Sticky Horizontal Scrollable 6-Tab Bar (< 768px, NO bottom tab bar) */}
       <div className="md:hidden sticky top-0 z-20 h-[44px] bg-[var(--bg-sidebar)] border-b border-[var(--border-default)] shrink-0">
         <div className="relative h-full">
           <nav
@@ -255,7 +255,7 @@ export function AdminShell({
       {/* Main Scrollable Content Canvas */}
       <main className="flex-1 md:h-full md:overflow-y-auto px-4 py-5 md:px-8 md:py-7">
         <div className={['mx-auto w-full space-y-6', activeDef.maxWidthClass].join(' ')}>
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
             <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
               {t(activeDef.labelKey)}
             </h1>

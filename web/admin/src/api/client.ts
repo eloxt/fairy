@@ -902,9 +902,10 @@ export async function exportAdminSkillZip(
   }
 
   const blob = await res.blob();
+  const safeSlug = fallbackSlug.trim() || 'skill';
   const filename = parseFilenameFromContentDisposition(
     res.headers.get('Content-Disposition'),
-    `${fallbackSlug}.zip`,
+    `${safeSlug}.zip`,
   );
   return { blob, filename };
 }

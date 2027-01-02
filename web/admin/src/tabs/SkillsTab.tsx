@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeEvent, DragEvent } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { ChangeEvent, DragEvent, KeyboardEvent } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -49,8 +57,35 @@ const MAX_CONTENT_LEN = 60000;
 const MAX_COMPANION_FILES = 20;
 const MAX_COMPANION_FILE_BYTES = 256 * 1024;
 const MAX_COMPANION_FILE_CHARS = 60000;
+const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 const ALLOWED_IMPORT_EXTS = ['.md', '.markdown', '.zip', '.skill'];
+
+export interface SkillsTabHandle {
+  openImport: (initialFile?: File) => void;
+  openCreate: () => void;
+}
+
+export interface SkillsHeaderActionsProps {
+  onImport: () => void;
+  onCreate: () => void;
+}
+
+export function SkillsHeaderActions({ onImport, onCreate }: SkillsHeaderActionsProps) {
+  const { t } = useI18n();
+  return (
+    <div className="flex items-center gap-2 shrink-0">
+      <Button variant="secondary" onClick={onImport}>
+        <Upload size={14} strokeWidth={1.6} />
+        <span>{t('skills.importButton')}</span>
+      </Button>
+      <Button variant="primary" onClick={onCreate}>
+        <Plus size={14} strokeWidth={1.6} />
+        <span>{t('skills.createButton')}</span>
+      </Button>
+    </div>
+  );
+}
 
 type Translator = (key: MessageKey) => string;
 
@@ -102,6 +137,61 @@ function byteLengthUTF8(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
+function normalizePathKey(path: string): string {
+  return path.trim().toLowerCase();
+}
+
+function isCompanionFileOversized(content: string): boolean {
+  return (
+    byteLengthUTF8(content) > MAX_COMPANION_FILE_BYTES ||
+    countRunes(content) > MAX_COMPANION_FILE_CHARS
+  );
+}
+
+function extractAdaptationHints(detail: SkillDetailDTO): string[] {
+  if (Array.isArray(detail.adaptation_hints) && detail.adaptation_hints.length > 0) {
+    return detail.adaptation_hints;
+  }
+  if (
+    Array.isArray(detail.frontmatter_meta?.adaptation_hints) &&
+    detail.frontmatter_meta.adaptation_hints.length > 0
+  ) {
+    return detail.frontmatter_meta.adaptation_hints;
+  }
+  return [];
+}
+
+function toSkillSummary(detail: SkillDetailDTO): SkillSummaryDTO {
+  const hints = extractAdaptationHints(detail);
+  return {
+    id: detail.id,
+    scope: detail.scope,
+    bot_id: detail.bot_id,
+    slug: detail.slug,
+    name: detail.name,
+    description: detail.description,
+    file_count:
+      typeof detail.file_count === 'number'
+        ? detail.file_count
+        : Array.isArray(detail.files)
+          ? detail.files.length
+          : 0,
+    asset_count:
+      typeof detail.asset_count === 'number'
+        ? detail.asset_count
+        : Array.isArray(detail.assets)
+          ? detail.assets.length
+          : 0,
+    is_enabled: detail.is_enabled,
+    sort_order: detail.sort_order,
+    version: detail.version,
+    adaptation_hints: hints.length > 0 ? hints : undefined,
+    created_by: detail.created_by,
+    created_at: detail.created_at,
+    updated_at: detail.updated_at,
+  };
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -119,11 +209,16 @@ export function formatSkillError(err: unknown, t: Translator): string {
     if (mapped) return t(mapped);
     if (err.status === 413) return t('skills.err.skill_package_too_large');
     if (err.status === 404) return t('skills.err.not_found');
-    if (err.status === 403) return t('skills.err.global_skill_readonly');
     if (err.status === 409) return t('skills.err.conflict');
     return err.message || t('common.saveFailed');
   }
+  if (err instanceof TypeError) {
+    return t('auth.networkError');
+  }
   if (err instanceof Error && err.message) {
+    if (/failed to fetch|networkerror|load failed|fetch failed/i.test(err.message)) {
+      return t('auth.networkError');
+    }
     return err.message;
   }
   return t('common.saveFailed');
@@ -251,11 +346,29 @@ function draftFromDetail(detail: SkillDetailDTO): EditorDraft {
     originalFilePaths: files.map((f) => f.file_path),
     excludeFilePaths: [],
     deleteAssetPaths: [],
-    adaptationHints: detail.frontmatter_meta?.adaptation_hints ?? [],
+    adaptationHints: extractAdaptationHints(detail),
   };
 }
 
-export function SkillsTab() {
+function placeholderEditDraft(skill: SkillSummaryDTO): EditorDraft {
+  return {
+    mode: 'edit',
+    id: skill.id,
+    version: skill.version,
+    name: skill.name,
+    slug: skill.slug,
+    description: skill.description,
+    content: '',
+    files: [],
+    assets: [],
+    originalFilePaths: [],
+    excludeFilePaths: [],
+    deleteAssetPaths: [],
+    adaptationHints: skill.adaptation_hints ?? [],
+  };
+}
+
+export const SkillsTab = forwardRef<SkillsTabHandle>(function SkillsTab(_props, ref) {
   const { t } = useI18n();
   const { pushToast } = useToast();
 
@@ -267,7 +380,8 @@ export function SkillsTab() {
   const dragDepthRef = useRef(0);
   const [cardDragActive, setCardDragActive] = useState(false);
 
-  // Optimistic toggle tracking
+  // Optimistic toggle tracking (synchronous ref + reactive state)
+  const togglingIdsRef = useRef<Set<string>>(new Set());
   const [togglingIds, setTogglingIds] = useState<Record<string, boolean>>({});
   const [exportingId, setExportingId] = useState<string | null>(null);
 
@@ -277,6 +391,7 @@ export function SkillsTab() {
   const [importEnabled, setImportEnabled] = useState(true);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const importDragDepthRef = useRef(0);
   const [importDropHover, setImportDropHover] = useState(false);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [overwriteConflict, setOverwriteConflict] = useState<{
@@ -284,7 +399,9 @@ export function SkillsTab() {
     existingName: string;
   } | null>(null);
 
-  // Create / Edit modal state
+  // Create / Edit modal state + async fetch race guard
+  const editAbortRef = useRef<AbortController | null>(null);
+  const editRequestSeqRef = useRef(0);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
@@ -326,18 +443,34 @@ export function SkillsTab() {
     return () => controller.abort();
   }, [fetchSkills]);
 
+  useEffect(() => {
+    return () => {
+      editAbortRef.current?.abort();
+      editAbortRef.current = null;
+    };
+  }, []);
+
+  const cancelPendingEditFetch = useCallback(() => {
+    editRequestSeqRef.current += 1;
+    editAbortRef.current?.abort();
+    editAbortRef.current = null;
+  }, []);
+
   // --- Optimistic Switch toggle ---
   const handleToggleEnabled = async (skill: SkillSummaryDTO, nextEnabled: boolean) => {
-    if (togglingIds[skill.id]) return;
+    if (togglingIdsRef.current.has(skill.id)) return;
+    togglingIdsRef.current.add(skill.id);
     setTogglingIds((prev) => ({ ...prev, [skill.id]: true }));
     setSkills((prev) =>
       prev.map((item) => (item.id === skill.id ? { ...item, is_enabled: nextEnabled } : item)),
     );
     try {
-      const updated = await updateAdminSkill(skill.id, { is_enabled: nextEnabled });
-      setSkills((prev) =>
-        prev.map((item) => (item.id === skill.id ? { ...item, ...updated } : item)),
-      );
+      const updated = await updateAdminSkill(skill.id, {
+        expected_version: skill.version,
+        is_enabled: nextEnabled,
+      });
+      const summary = toSkillSummary(updated);
+      setSkills((prev) => prev.map((item) => (item.id === skill.id ? summary : item)));
       pushToast(
         tf(
           t,
@@ -355,6 +488,7 @@ export function SkillsTab() {
       );
       pushToast(formatSkillError(err, t), 'danger');
     } finally {
+      togglingIdsRef.current.delete(skill.id);
       setTogglingIds((prev) => {
         const next = { ...prev };
         delete next[skill.id];
@@ -379,33 +513,41 @@ export function SkillsTab() {
   };
 
   // --- Import modal & full-card drop helpers ---
-  const validateCandidateFile = (file: File): string | null => {
-    if (!hasAllowedImportExt(file.name)) {
-      return t('skills.err.unsupportedFile');
-    }
-    if (file.size > MAX_PACKAGE_BYTES) {
-      return t('skills.err.skill_package_too_large');
-    }
-    return null;
-  };
-
-  const openImportModal = (initialFile?: File) => {
-    setImportError(null);
-    setOverwriteConflict(null);
-    setImportEnabled(true);
-    if (initialFile) {
-      const validationErr = validateCandidateFile(initialFile);
-      if (validationErr) {
-        setImportFile(null);
-        setImportError(validationErr);
-      } else {
-        setImportFile(initialFile);
+  const validateCandidateFile = useCallback(
+    (file: File): string | null => {
+      if (!hasAllowedImportExt(file.name)) {
+        return t('skills.err.unsupportedFile');
       }
-    } else {
-      setImportFile(null);
-    }
-    setImportOpen(true);
-  };
+      if (file.size > MAX_PACKAGE_BYTES) {
+        return t('skills.err.skill_package_too_large');
+      }
+      return null;
+    },
+    [t],
+  );
+
+  const openImportModal = useCallback(
+    (initialFile?: File) => {
+      importDragDepthRef.current = 0;
+      setImportDropHover(false);
+      setImportError(null);
+      setOverwriteConflict(null);
+      setImportEnabled(true);
+      if (initialFile) {
+        const validationErr = validateCandidateFile(initialFile);
+        if (validationErr) {
+          setImportFile(null);
+          setImportError(validationErr);
+        } else {
+          setImportFile(initialFile);
+        }
+      } else {
+        setImportFile(null);
+      }
+      setImportOpen(true);
+    },
+    [validateCandidateFile],
+  );
 
   const handleCardDragEnter = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -469,17 +611,22 @@ export function SkillsTab() {
         is_enabled: importEnabled,
       });
       setOverwriteConflict(null);
+      importDragDepthRef.current = 0;
+      setImportDropHover(false);
       setImportOpen(false);
       setImportFile(null);
       await fetchSkills();
       pushToast(tf(t, 'skills.importSuccess', { name: created.name }), 'success');
 
-      const hints = created.frontmatter_meta?.adaptation_hints ?? [];
-      if (hints.length > 0) {
-        const firstKey = ADAPTATION_HINT_KEY_MAP[hints[0]!];
-        if (firstKey) {
-          pushToast(t(firstKey), 'info');
-        }
+      const hints = extractAdaptationHints(created);
+      const hintMessages = Array.from(new Set(hints))
+        .map((hint) => {
+          const key = ADAPTATION_HINT_KEY_MAP[hint];
+          return key ? t(key) : null;
+        })
+        .filter((msg): msg is string => msg !== null);
+      if (hintMessages.length > 0) {
+        pushToast(hintMessages.join(' '), 'info');
       }
     } catch (err) {
       if (
@@ -503,7 +650,17 @@ export function SkillsTab() {
   };
 
   // --- Create / Edit modal helpers ---
-  const openCreateModal = () => {
+  const closeEditorModal = useCallback(() => {
+    if (editorSaving) return;
+    cancelPendingEditFetch();
+    setEditorLoading(false);
+    setEditorOpen(false);
+    setEditorError(null);
+    setConflictVersion(null);
+  }, [editorSaving, cancelPendingEditFetch]);
+
+  const openCreateModal = useCallback(() => {
+    cancelPendingEditFetch();
     setEditorError(null);
     setConflictVersion(null);
     setRebasedFromVersion(null);
@@ -516,9 +673,23 @@ export function SkillsTab() {
     setCompanionExpanded(false);
     setEditorLoading(false);
     setEditorOpen(true);
-  };
+  }, [cancelPendingEditFetch]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      openImport: openImportModal,
+      openCreate: openCreateModal,
+    }),
+    [openImportModal, openCreateModal],
+  );
 
   const openEditModal = async (skill: SkillSummaryDTO) => {
+    cancelPendingEditFetch();
+    const controller = new AbortController();
+    editAbortRef.current = controller;
+    const reqSeq = editRequestSeqRef.current;
+
     setEditorError(null);
     setConflictVersion(null);
     setRebasedFromVersion(null);
@@ -527,10 +698,15 @@ export function SkillsTab() {
     setNewFilePath('');
     setNewFileContent('');
     setNewFileError(null);
+    setDraft(placeholderEditDraft(skill));
+    setCompanionExpanded(false);
     setEditorLoading(true);
     setEditorOpen(true);
     try {
-      const detail = await getAdminSkill(skill.id);
+      const detail = await getAdminSkill(skill.id, controller.signal);
+      if (reqSeq !== editRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       const nextDraft = draftFromDetail(detail);
       setDraft(nextDraft);
       const hasCompanions =
@@ -539,38 +715,81 @@ export function SkillsTab() {
         nextDraft.adaptationHints.length > 0;
       setCompanionExpanded(hasCompanions);
     } catch (err) {
+      if (
+        reqSeq !== editRequestSeqRef.current ||
+        controller.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError'
+      ) {
+        return;
+      }
       setEditorOpen(false);
       pushToast(formatSkillError(err, t), 'danger');
     } finally {
-      setEditorLoading(false);
+      if (reqSeq === editRequestSeqRef.current) {
+        if (editAbortRef.current === controller) {
+          editAbortRef.current = null;
+        }
+        setEditorLoading(false);
+      }
     }
   };
 
   const nameLen = useMemo(() => countRunes(draft.name.trim()), [draft.name]);
-  const slugLen = useMemo(() => countRunes(draft.slug.trim()), [draft.slug]);
+  const slugTrimmed = useMemo(() => draft.slug.trim(), [draft.slug]);
+  const slugLen = useMemo(() => countRunes(slugTrimmed), [slugTrimmed]);
   const descLen = useMemo(() => countRunes(draft.description.trim()), [draft.description]);
   const contentLen = useMemo(() => countRunes(draft.content), [draft.content]);
 
-  const descInvalid = draft.description.length > 0 && (descLen < MIN_DESC_LEN || descLen > MAX_DESC_LEN);
+  const excludedFileKeySet = useMemo(
+    () => new Set(draft.excludeFilePaths.map(normalizePathKey)),
+    [draft.excludeFilePaths],
+  );
+  const deletedAssetKeySet = useMemo(
+    () => new Set(draft.deleteAssetPaths.map(normalizePathKey)),
+    [draft.deleteAssetPaths],
+  );
+  const originalFileKeySet = useMemo(
+    () => new Set(draft.originalFilePaths.map(normalizePathKey)),
+    [draft.originalFilePaths],
+  );
+
+  const anyCompanionOversized = useMemo(
+    () =>
+      draft.files.some(
+        (f) =>
+          !excludedFileKeySet.has(normalizePathKey(f.file_path)) &&
+          isCompanionFileOversized(f.content),
+      ),
+    [draft.files, excludedFileKeySet],
+  );
+
+  const nameTooLong = nameLen > MAX_NAME_LEN;
+  const slugInvalid =
+    slugTrimmed.length > 0 && (slugLen > MAX_SLUG_LEN || !SLUG_RE.test(slugTrimmed));
+  const descInvalid =
+    draft.description.length > 0 && (descLen < MIN_DESC_LEN || descLen > MAX_DESC_LEN);
   const contentInvalid = contentLen > MAX_CONTENT_LEN;
   const canSubmitEditor =
     !editorLoading &&
     !editorSaving &&
     nameLen >= 1 &&
-    nameLen <= MAX_NAME_LEN &&
-    slugLen <= MAX_SLUG_LEN &&
+    !nameTooLong &&
+    !slugInvalid &&
     descLen >= MIN_DESC_LEN &&
     descLen <= MAX_DESC_LEN &&
     draft.content.trim().length > 0 &&
-    contentLen <= MAX_CONTENT_LEN;
+    !contentInvalid &&
+    !anyCompanionOversized;
 
   const activeCompanionFilesCount = useMemo(() => {
-    const excluded = new Set(draft.excludeFilePaths);
-    const activeFiles = draft.files.filter((f) => !excluded.has(f.file_path)).length;
-    const deletedAssets = new Set(draft.deleteAssetPaths);
-    const activeAssets = draft.assets.filter((a) => !deletedAssets.has(a.path)).length;
+    const activeFiles = draft.files.filter(
+      (f) => !excludedFileKeySet.has(normalizePathKey(f.file_path)),
+    ).length;
+    const activeAssets = draft.assets.filter(
+      (a) => !deletedAssetKeySet.has(normalizePathKey(a.path)),
+    ).length;
     return activeFiles + activeAssets;
-  }, [draft.files, draft.excludeFilePaths, draft.assets, draft.deleteAssetPaths]);
+  }, [draft.files, draft.assets, excludedFileKeySet, deletedAssetKeySet]);
 
   const handleLoadLocalTextFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -602,23 +821,25 @@ export function SkillsTab() {
       setNewFileError(t('skills.companionPathRequired'));
       return;
     }
+    const cleanedKey = normalizePathKey(cleanedPath);
     const remainingTextFiles = draft.files.filter(
-      (f) => !draft.excludeFilePaths.includes(f.file_path) && f.file_path !== cleanedPath,
+      (f) =>
+        !excludedFileKeySet.has(normalizePathKey(f.file_path)) &&
+        normalizePathKey(f.file_path) !== cleanedKey,
     );
     if (remainingTextFiles.length >= MAX_COMPANION_FILES) {
       setNewFileError(t('skills.companionLimitError'));
       return;
     }
-    if (
-      byteLengthUTF8(newFileContent) > MAX_COMPANION_FILE_BYTES ||
-      countRunes(newFileContent) > MAX_COMPANION_FILE_CHARS
-    ) {
+    if (isCompanionFileOversized(newFileContent)) {
       setNewFileError(t('skills.companionLimitError'));
       return;
     }
 
     setDraft((prev) => {
-      const nextFiles = prev.files.filter((f) => f.file_path !== cleanedPath);
+      const nextFiles = prev.files.filter(
+        (f) => normalizePathKey(f.file_path) !== cleanedKey,
+      );
       nextFiles.push({
         file_path: cleanedPath,
         content: newFileContent,
@@ -627,7 +848,9 @@ export function SkillsTab() {
       return {
         ...prev,
         files: nextFiles,
-        excludeFilePaths: prev.excludeFilePaths.filter((p) => p !== cleanedPath),
+        excludeFilePaths: prev.excludeFilePaths.filter(
+          (p) => normalizePathKey(p) !== cleanedKey,
+        ),
       };
     });
     setAddingFile(false);
@@ -637,31 +860,35 @@ export function SkillsTab() {
   };
 
   const handleToggleRemoveTextFile = (filePath: string) => {
-    if (draft.mode === 'create' || !draft.originalFilePaths.includes(filePath)) {
+    const targetKey = normalizePathKey(filePath);
+    if (draft.mode === 'create' || !originalFileKeySet.has(targetKey)) {
       setDraft((prev) => ({
         ...prev,
-        files: prev.files.filter((f) => f.file_path !== filePath),
+        files: prev.files.filter((f) => normalizePathKey(f.file_path) !== targetKey),
       }));
       return;
     }
     setDraft((prev) => {
-      const exists = prev.excludeFilePaths.includes(filePath);
+      const exists = prev.excludeFilePaths.some((p) => normalizePathKey(p) === targetKey);
+      const canonicalPath =
+        prev.originalFilePaths.find((p) => normalizePathKey(p) === targetKey) ?? filePath;
       return {
         ...prev,
         excludeFilePaths: exists
-          ? prev.excludeFilePaths.filter((p) => p !== filePath)
-          : [...prev.excludeFilePaths, filePath],
+          ? prev.excludeFilePaths.filter((p) => normalizePathKey(p) !== targetKey)
+          : [...prev.excludeFilePaths, canonicalPath],
       };
     });
   };
 
   const handleToggleRemoveAsset = (assetPath: string) => {
+    const targetKey = normalizePathKey(assetPath);
     setDraft((prev) => {
-      const exists = prev.deleteAssetPaths.includes(assetPath);
+      const exists = prev.deleteAssetPaths.some((p) => normalizePathKey(p) === targetKey);
       return {
         ...prev,
         deleteAssetPaths: exists
-          ? prev.deleteAssetPaths.filter((p) => p !== assetPath)
+          ? prev.deleteAssetPaths.filter((p) => normalizePathKey(p) !== targetKey)
           : [...prev.deleteAssetPaths, assetPath],
       };
     });
@@ -672,15 +899,14 @@ export function SkillsTab() {
     setEditorSaving(true);
     setEditorError(null);
     try {
-      const excludedSet = new Set(draft.excludeFilePaths);
       const activeFiles = draft.files
-        .filter((f) => !excludedSet.has(f.file_path))
+        .filter((f) => !excludedFileKeySet.has(normalizePathKey(f.file_path)))
         .map((f) => ({ file_path: f.file_path, content: f.content }));
 
       if (draft.mode === 'create') {
         const created = await createAdminSkill({
           name: draft.name.trim(),
-          slug: draft.slug.trim() || undefined,
+          slug: slugTrimmed || undefined,
           description: draft.description.trim(),
           content: draft.content,
           files: activeFiles.length > 0 ? activeFiles : undefined,
@@ -692,7 +918,7 @@ export function SkillsTab() {
         const updated = await updateAdminSkill(draft.id, {
           expected_version: draft.version,
           name: draft.name.trim(),
-          slug: draft.slug.trim() || undefined,
+          slug: slugTrimmed || undefined,
           description: draft.description.trim(),
           content: draft.content,
           files: activeFiles,
@@ -722,12 +948,30 @@ export function SkillsTab() {
     }
   };
 
+  const handleEditorKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && conflictVersion === null) {
+      e.preventDefault();
+      void handleSaveEditor();
+    }
+  };
+
   const handlePullLatestSkill = async () => {
     if (!draft.id) return;
     setPullingLatest(true);
     try {
       const latest = await getAdminSkill(draft.id);
-      setDraft(draftFromDetail(latest));
+      const nextDraft = draftFromDetail(latest);
+      setDraft(nextDraft);
+      setExpandedFilePaths({});
+      setAddingFile(false);
+      setNewFilePath('');
+      setNewFileContent('');
+      setNewFileError(null);
+      setCompanionExpanded(
+        nextDraft.files.length > 0 ||
+          nextDraft.assets.length > 0 ||
+          nextDraft.adaptationHints.length > 0,
+      );
       setConflictVersion(null);
       setRebasedFromVersion(null);
       setEditorError(null);
@@ -759,27 +1003,6 @@ export function SkillsTab() {
   return (
     <div className="space-y-4">
       <section className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-          <div className="flex items-baseline gap-2">
-            <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-secondary)]">
-              {t('skills.sectionTitle')}
-            </h2>
-            {skills.length > 0 && (
-              <span className="text-[12px] text-[var(--text-muted)] tnum">{skills.length}</span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => openImportModal()}>
-              <Upload size={14} strokeWidth={1.6} />
-              <span>{t('skills.importButton')}</span>
-            </Button>
-            <Button variant="primary" onClick={openCreateModal}>
-              <Plus size={14} strokeWidth={1.6} />
-              <span>{t('skills.createButton')}</span>
-            </Button>
-          </div>
-        </div>
-
         <p className="text-[12px] text-[var(--text-muted)] px-0.5 leading-relaxed">
           {t('skills.scopeHint')}
         </p>
@@ -833,10 +1056,9 @@ export function SkillsTab() {
             <Card>
               {skills.map((skill) => {
                 const totalCompanions =
-                  (skill.companion_file_count ?? 0) + (skill.asset_count ?? 0);
+                  (skill.file_count ?? 0) + (skill.asset_count ?? 0);
                 const hasLocalScripts =
-                  skill.frontmatter_meta?.adaptation_hints?.includes('contains_local_scripts') ??
-                  false;
+                  skill.adaptation_hints?.includes('contains_local_scripts') ?? false;
                 const isToggling = Boolean(togglingIds[skill.id]);
                 const isExporting = exportingId === skill.id;
 
@@ -952,6 +1174,8 @@ export function SkillsTab() {
         open={importOpen}
         onClose={() => {
           if (!importBusy) {
+            importDragDepthRef.current = 0;
+            setImportDropHover(false);
             setImportOpen(false);
             setImportError(null);
             setOverwriteConflict(null);
@@ -968,7 +1192,11 @@ export function SkillsTab() {
               <Button
                 variant="secondary"
                 disabled={importBusy}
-                onClick={() => setImportOpen(false)}
+                onClick={() => {
+                  importDragDepthRef.current = 0;
+                  setImportDropHover(false);
+                  setImportOpen(false);
+                }}
               >
                 {t('common.cancel')}
               </Button>
@@ -997,6 +1225,7 @@ export function SkillsTab() {
           <div
             role="button"
             tabIndex={0}
+            data-testid="skills-import-dropzone"
             onClick={() => importFileInputRef.current?.click()}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -1004,13 +1233,28 @@ export function SkillsTab() {
                 importFileInputRef.current?.click();
               }
             }}
-            onDragOver={(e) => {
+            onDragEnter={(e) => {
               e.preventDefault();
+              e.stopPropagation();
+              importDragDepthRef.current += 1;
               setImportDropHover(true);
             }}
-            onDragLeave={() => setImportDropHover(false)}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              importDragDepthRef.current = Math.max(0, importDragDepthRef.current - 1);
+              if (importDragDepthRef.current === 0) {
+                setImportDropHover(false);
+              }
+            }}
             onDrop={(e) => {
               e.preventDefault();
+              e.stopPropagation();
+              importDragDepthRef.current = 0;
               setImportDropHover(false);
               const file = e.dataTransfer?.files?.[0] ?? null;
               handleSelectImportFile(file);
@@ -1022,11 +1266,15 @@ export function SkillsTab() {
                 : 'border-[var(--border-default)] bg-[var(--bg-well)] hover:border-[var(--text-secondary)]',
             ].join(' ')}
           >
-            <Upload size={20} strokeWidth={1.6} className="mx-auto text-[var(--text-muted)]" />
-            <div className="mt-2 text-[13.5px] font-medium text-[var(--text-primary)]">
+            <Upload
+              size={20}
+              strokeWidth={1.6}
+              className="pointer-events-none mx-auto text-[var(--text-muted)]"
+            />
+            <div className="pointer-events-none mt-2 text-[13.5px] font-medium text-[var(--text-primary)]">
               {t('skills.importDropTitle')}
             </div>
-            <div className="mt-1 text-[12px] text-[var(--text-muted)]">
+            <div className="pointer-events-none mt-1 text-[12px] text-[var(--text-muted)]">
               {t('skills.importDropHint')}
             </div>
           </div>
@@ -1099,13 +1347,7 @@ export function SkillsTab() {
       {/* Create / Edit Skill Modal (size="xl" 640px) */}
       <Modal
         open={editorOpen}
-        onClose={() => {
-          if (!editorSaving) {
-            setEditorOpen(false);
-            setEditorError(null);
-            setConflictVersion(null);
-          }
-        }}
+        onClose={closeEditorModal}
         title={
           draft.mode === 'create'
             ? t('skills.createModalTitle')
@@ -1137,7 +1379,7 @@ export function SkillsTab() {
               <Button
                 variant="secondary"
                 disabled={editorSaving}
-                onClick={() => setEditorOpen(false)}
+                onClick={closeEditorModal}
               >
                 {t('common.cancel')}
               </Button>
@@ -1158,7 +1400,7 @@ export function SkillsTab() {
             {t('common.loading')}
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-4" onKeyDown={handleEditorKeyDown}>
             {rebasedFromVersion !== null && (
               <div className="bg-[var(--bg-well)] border border-[var(--border-subtle)] rounded-[8px] px-3 py-2 flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
                 <Info size={14} strokeWidth={1.6} className="shrink-0 mt-0.5 text-[var(--text-muted)]" />
@@ -1178,19 +1420,31 @@ export function SkillsTab() {
             {/* Field 1: Name + inline optional Slug */}
             <div className="grid grid-cols-1 md:grid-cols-[2fr_1fr] gap-3">
               <div className="space-y-1.5">
-                <label
-                  htmlFor="skill-name-input"
-                  className="block text-[12.5px] font-medium text-[var(--text-primary)]"
-                >
-                  {t('skills.fieldName')}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="skill-name-input"
+                    className="block text-[12.5px] font-medium text-[var(--text-primary)]"
+                  >
+                    {t('skills.fieldName')}
+                  </label>
+                  {nameTooLong && (
+                    <span className="text-[11.5px] text-[var(--danger)] tnum">
+                      {nameLen.toLocaleString()} / {MAX_NAME_LEN.toLocaleString()}
+                    </span>
+                  )}
+                </div>
                 <Input
                   id="skill-name-input"
                   value={draft.name}
-                  maxLength={MAX_NAME_LEN}
+                  error={nameTooLong}
                   placeholder={t('skills.fieldNamePlaceholder')}
                   onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
                 />
+                {nameTooLong && (
+                  <p className="text-[11.5px] text-[var(--danger)]">
+                    {t('skills.err.nameTooLong')}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -1201,18 +1455,30 @@ export function SkillsTab() {
                   >
                     {t('skills.fieldSlug')}
                   </label>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {t('skills.fieldSlugOptional')}
+                  <span
+                    className={[
+                      'text-[11px] tnum',
+                      slugInvalid ? 'text-[var(--danger)]' : 'text-[var(--text-muted)]',
+                    ].join(' ')}
+                  >
+                    {slugLen > MAX_SLUG_LEN
+                      ? `${slugLen} / ${MAX_SLUG_LEN}`
+                      : t('skills.fieldSlugOptional')}
                   </span>
                 </div>
                 <Input
                   id="skill-slug-input"
                   mono
                   value={draft.slug}
-                  maxLength={MAX_SLUG_LEN}
+                  error={slugInvalid}
                   placeholder={t('skills.fieldSlugPlaceholder')}
                   onChange={(e) => setDraft((prev) => ({ ...prev, slug: e.target.value }))}
                 />
+                {slugInvalid && (
+                  <p className="text-[11.5px] text-[var(--danger)]">
+                    {t('skills.err.invalidSlug')}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1375,9 +1641,12 @@ export function SkillsTab() {
                     <div className="space-y-2">
                       {/* Companion UTF-8 text files */}
                       {draft.files.map((file) => {
-                        const markedRemoved = draft.excludeFilePaths.includes(file.file_path);
+                        const fileKey = normalizePathKey(file.file_path);
+                        const markedRemoved = excludedFileKeySet.has(fileKey);
                         const isExpanded = Boolean(expandedFilePaths[file.file_path]);
                         const sizeBytes = file.size_bytes ?? byteLengthUTF8(file.content);
+                        const fileOversized =
+                          !markedRemoved && isCompanionFileOversized(file.content);
 
                         return (
                           <div
@@ -1401,7 +1670,14 @@ export function SkillsTab() {
                                 >
                                   {file.file_path}
                                 </span>
-                                <span className="text-[11.5px] text-[var(--text-muted)] tnum shrink-0">
+                                <span
+                                  className={[
+                                    'text-[11.5px] tnum shrink-0',
+                                    fileOversized
+                                      ? 'text-[var(--danger)]'
+                                      : 'text-[var(--text-muted)]',
+                                  ].join(' ')}
+                                >
                                   {formatBytes(sizeBytes)}
                                 </span>
                                 {markedRemoved && (
@@ -1439,26 +1715,36 @@ export function SkillsTab() {
                               </div>
                             </div>
                             {isExpanded && !markedRemoved && (
-                              <textarea
-                                rows={6}
-                                value={file.content}
-                                onChange={(e) => {
-                                  const nextVal = e.target.value;
-                                  setDraft((prev) => ({
-                                    ...prev,
-                                    files: prev.files.map((item) =>
-                                      item.file_path === file.file_path
-                                        ? {
-                                            ...item,
-                                            content: nextVal,
-                                            size_bytes: byteLengthUTF8(nextVal),
-                                          }
-                                        : item,
-                                    ),
-                                  }));
-                                }}
-                                className="w-full px-2.5 py-2 fairy-input font-mono-code text-[12px] leading-relaxed resize-y"
-                              />
+                              <div className="space-y-1">
+                                <textarea
+                                  rows={6}
+                                  value={file.content}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    setDraft((prev) => ({
+                                      ...prev,
+                                      files: prev.files.map((item) =>
+                                        item.file_path === file.file_path
+                                          ? {
+                                              ...item,
+                                              content: nextVal,
+                                              size_bytes: byteLengthUTF8(nextVal),
+                                            }
+                                          : item,
+                                      ),
+                                    }));
+                                  }}
+                                  className={[
+                                    'w-full px-2.5 py-2 fairy-input font-mono-code text-[12px] leading-relaxed resize-y',
+                                    fileOversized ? 'border-[var(--danger)]' : '',
+                                  ].join(' ')}
+                                />
+                                {fileOversized && (
+                                  <div className="text-[11.5px] text-[var(--danger)]">
+                                    {t('skills.companionLimitError')}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         );
@@ -1471,7 +1757,9 @@ export function SkillsTab() {
                             {t('skills.assetsLabel')}
                           </div>
                           {draft.assets.map((asset) => {
-                            const markedRemoved = draft.deleteAssetPaths.includes(asset.path);
+                            const markedRemoved = deletedAssetKeySet.has(
+                              normalizePathKey(asset.path),
+                            );
                             return (
                               <div
                                 key={asset.id || asset.path}
@@ -1564,4 +1852,4 @@ export function SkillsTab() {
       />
     </div>
   );
-}
+});

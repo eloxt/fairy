@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listAdminUsers } from './api/client';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { LoginPage } from './auth/LoginPage';
@@ -11,7 +11,8 @@ import { useAdminRouter } from './router/useAdminRouter';
 import type { AdminTabId } from './router/useAdminRouter';
 import { ConnectionsTab } from './tabs/ConnectionsTab';
 import { ModelsTab } from './tabs/ModelsTab';
-import { SkillsTab } from './tabs/SkillsTab';
+import { SkillsHeaderActions, SkillsTab } from './tabs/SkillsTab';
+import type { SkillsTabHandle } from './tabs/SkillsTab';
 import { SystemTab } from './tabs/SystemTab';
 import { UsageTab } from './tabs/UsageTab';
 import { UsersTab } from './tabs/UsersTab';
@@ -22,6 +23,7 @@ function AdminAppContent() {
   const { status, user, signOut } = useAuth();
   const { t } = useI18n();
   const [pendingUsersCount, setPendingUsersCount] = useState(0);
+  const skillsTabRef = useRef<SkillsTabHandle | null>(null);
 
   // Load pending users count once authenticated so the Users nav badge displays promptly.
   useEffect(() => {
@@ -101,6 +103,14 @@ function AdminAppContent() {
 
   const activeTab: AdminTabId = route.kind === 'tab' ? route.tab : 'models';
 
+  const headerAction =
+    activeTab === 'skills' ? (
+      <SkillsHeaderActions
+        onImport={() => skillsTabRef.current?.openImport()}
+        onCreate={() => skillsTabRef.current?.openCreate()}
+      />
+    ) : undefined;
+
   return (
     <AdminShell
       activeTab={activeTab}
@@ -108,10 +118,11 @@ function AdminAppContent() {
       user={user}
       pendingUsersCount={pendingUsersCount}
       onSignOut={() => void handleSignOut()}
+      headerAction={headerAction}
     >
       {activeTab === 'models' && <ModelsTab />}
       {activeTab === 'connections' && <ConnectionsTab />}
-      {activeTab === 'skills' && <SkillsTab />}
+      {activeTab === 'skills' && <SkillsTab ref={skillsTabRef} />}
       {activeTab === 'users' && <UsersTab onPendingCountChange={setPendingUsersCount} />}
       {activeTab === 'system' && <SystemTab />}
       {activeTab === 'usage' && <UsageTab />}

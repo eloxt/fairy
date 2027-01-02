@@ -274,7 +274,7 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     expect(screen.queryAllByRole('dialog')).toHaveLength(0);
   });
 
-  it('hot-switches theme system -> light -> dark and renders mobile sticky 5-tab bar', () => {
+  it('hot-switches theme system -> light -> dark and renders mobile sticky 6-tab bar', () => {
     const onSelectTab = vi.fn();
     render(
       <ThemeProvider>

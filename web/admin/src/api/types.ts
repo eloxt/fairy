@@ -583,7 +583,6 @@ export interface SkillAssetDTO {
   mime_type: string;
   size_bytes: number;
   sha256: string;
-  created_at: string;
 }
 
 export interface SkillSummaryDTO {
@@ -593,12 +592,12 @@ export interface SkillSummaryDTO {
   slug: string;
   name: string;
   description: string;
+  file_count: number;
+  asset_count: number;
   is_enabled: boolean;
   sort_order: number;
   version: number;
-  companion_file_count: number;
-  asset_count: number;
-  frontmatter_meta?: SkillFrontmatterMeta;
+  adaptation_hints?: string[];
   created_by: SkillCreatedBy;
   created_at: string;
   updated_at: string;
@@ -606,6 +605,7 @@ export interface SkillSummaryDTO {
 
 export interface SkillDetailDTO extends SkillSummaryDTO {
   content: string;
+  frontmatter_meta?: SkillFrontmatterMeta;
   files: SkillFileDTO[];
   assets: SkillAssetDTO[];
 }
