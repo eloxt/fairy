@@ -3,6 +3,7 @@ import {
   buildAdminExchangePayload,
   buildCreateMCPServerPayload,
   buildCreateModelPayload,
+  buildCreateSkillPayload,
   buildDiscoverModelsPayload,
   buildLoginPayload,
   buildLogoutPayload,
@@ -20,6 +21,7 @@ import {
   buildUpdateMCPServerPayload,
   buildUpdateModelPayload,
   buildUpdatePersonalMCPPolicyPayload,
+  buildUpdateSkillPayload,
   buildUpdateSystemPromptPayload,
   buildUpdateSystemSettingsPayload,
   buildUpdateWebSearchPayload,
@@ -47,6 +49,9 @@ import type {
   MeResponse,
   PersonalMCPPolicyDTO,
   PreviewAdminSystemPromptResponse,
+  SkillDetailDTO,
+  SkillListResponse,
+  SkillSummaryDTO,
   TestAttachmentStorageResponse,
   TestDecisionConfigResponse,
   TestEmbeddingConfigResponse,
@@ -787,4 +792,119 @@ export async function getAdminUsage(
   if (query.call_type) params.set('call_type', query.call_type);
   const qs = params.toString();
   return apiRequest<AdminUsageResponse>(`/v1/admin/usage${qs ? `?${qs}` : ''}`, { signal });
+}
+
+// --- V4.5 Global Skills ---
+
+export async function listAdminSkills(signal?: AbortSignal): Promise<SkillSummaryDTO[]> {
+  const data = await apiRequest<SkillListResponse>('/v1/admin/skills', { signal });
+  return Array.isArray(data?.skills) ? data.skills : [];
+}
+
+export async function getAdminSkill(id: string, signal?: AbortSignal): Promise<SkillDetailDTO> {
+  return apiRequest<SkillDetailDTO>(`/v1/admin/skills/${encodeURIComponent(id)}`, { signal });
+}
+
+export async function createAdminSkill(input: Record<string, unknown>): Promise<SkillDetailDTO> {
+  return apiRequest<SkillDetailDTO>('/v1/admin/skills', {
+    method: 'POST',
+    body: buildCreateSkillPayload(input),
+  });
+}
+
+export async function importAdminSkill(
+  file: File,
+  options: { overwrite?: boolean; is_enabled?: boolean } = {},
+): Promise<SkillDetailDTO> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const params = new URLSearchParams();
+  if (options.overwrite) {
+    params.set('overwrite', 'true');
+  }
+  if (options.is_enabled !== undefined) {
+    params.set('is_enabled', options.is_enabled ? 'true' : 'false');
+  }
+  const qs = params.toString();
+  return apiRequest<SkillDetailDTO>(`/v1/admin/skills/import${qs ? `?${qs}` : ''}`, {
+    method: 'POST',
+    rawBody: formData,
+  });
+}
+
+export async function updateAdminSkill(
+  id: string,
+  input: Record<string, unknown>,
+): Promise<SkillDetailDTO> {
+  return apiRequest<SkillDetailDTO>(`/v1/admin/skills/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: buildUpdateSkillPayload(input),
+  });
+}
+
+export async function deleteAdminSkill(id: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(`/v1/admin/skills/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+function parseFilenameFromContentDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const quoted = /filename="([^"]+)"/i.exec(header);
+  if (quoted && quoted[1]) return quoted[1];
+  const bare = /filename=([^;\s]+)/i.exec(header);
+  if (bare && bare[1]) return bare[1];
+  return fallback;
+}
+
+export async function exportAdminSkillZip(
+  id: string,
+  fallbackSlug = 'skill',
+): Promise<{ blob: Blob; filename: string }> {
+  const path = `/v1/admin/skills/${encodeURIComponent(id)}/export`;
+  const requestEpoch = authEpoch;
+  const exec = async (tokenOverride?: string | null): Promise<Response> => {
+    const headers: Record<string, string> = {
+      'Accept-Language': currentLanguage,
+    };
+    const token = tokenOverride !== undefined ? tokenOverride : memoryAccessToken;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return fetch(path, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+    });
+  };
+
+  let res = await exec();
+  if (res.status === 401) {
+    const refreshed = await refreshSession();
+    if (requestEpoch === authEpoch) {
+      if (refreshed && refreshed.access_token) {
+        res = await exec(refreshed.access_token);
+      } else {
+        clearAccessToken();
+        sessionExpiredListener?.();
+      }
+    }
+  }
+
+  if (!res.ok) {
+    const envelope = await parseEnvelope<unknown>(res);
+    throw new APIError(
+      res.status,
+      envelope.error?.code ?? 'ERR_HTTP',
+      envelope.error?.message ?? (res.statusText || 'Export failed'),
+      envelope.error?.details,
+    );
+  }
+
+  const blob = await res.blob();
+  const filename = parseFilenameFromContentDisposition(
+    res.headers.get('Content-Disposition'),
+    `${fallbackSlug}.zip`,
+  );
+  return { blob, filename };
 }

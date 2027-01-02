@@ -11,6 +11,7 @@ import { useAdminRouter } from './router/useAdminRouter';
 import type { AdminTabId } from './router/useAdminRouter';
 import { ConnectionsTab } from './tabs/ConnectionsTab';
 import { ModelsTab } from './tabs/ModelsTab';
+import { SkillsTab } from './tabs/SkillsTab';
 import { SystemTab } from './tabs/SystemTab';
 import { UsageTab } from './tabs/UsageTab';
 import { UsersTab } from './tabs/UsersTab';
@@ -110,6 +111,7 @@ function AdminAppContent() {
     >
       {activeTab === 'models' && <ModelsTab />}
       {activeTab === 'connections' && <ConnectionsTab />}
+      {activeTab === 'skills' && <SkillsTab />}
       {activeTab === 'users' && <UsersTab onPendingCountChange={setPendingUsersCount} />}
       {activeTab === 'system' && <SystemTab />}
       {activeTab === 'usage' && <UsageTab />}

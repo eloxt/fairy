@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Cpu,
   LogOut,
   Monitor,
@@ -28,6 +29,7 @@ interface NavTabDef {
 export const ADMIN_TABS: readonly NavTabDef[] = [
   { id: 'models', labelKey: 'nav.models', icon: Cpu, maxWidthClass: 'max-w-[720px]' },
   { id: 'connections', labelKey: 'nav.connections', icon: Plug, maxWidthClass: 'max-w-[840px]' },
+  { id: 'skills', labelKey: 'nav.skills', icon: BookOpen, maxWidthClass: 'max-w-[840px]' },
   { id: 'users', labelKey: 'nav.users', icon: Users, maxWidthClass: 'max-w-[840px]' },
   { id: 'system', labelKey: 'nav.system', icon: SlidersHorizontal, maxWidthClass: 'max-w-[720px]' },
   { id: 'usage', labelKey: 'nav.usage', icon: BarChart3, maxWidthClass: 'max-w-[840px]' },

@@ -303,14 +303,16 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(window.localStorage.getItem('fairy_admin_theme')).toBe('dark');
 
-    // Mobile sticky horizontal 5-tab strip (no bottom fixed tab bar).
+    // Mobile sticky horizontal 6-tab strip (no bottom fixed tab bar).
     const mobileStickyBar = document.querySelector('div.sticky.top-0');
     expect(mobileStickyBar).not.toBeNull();
     expect(document.querySelector('nav.fixed.bottom-0')).toBeNull();
 
     const mobileTabs = mobileStickyBar!.querySelectorAll('nav button');
-    expect(mobileTabs).toHaveLength(5);
-    fireEvent.click(mobileTabs[2]!); // Users tab
+    expect(mobileTabs).toHaveLength(6);
+    fireEvent.click(mobileTabs[2]!); // Skills tab (right after Connections)
+    expect(onSelectTab).toHaveBeenCalledWith('skills');
+    fireEvent.click(mobileTabs[3]!); // Users tab
     expect(onSelectTab).toHaveBeenCalledWith('users');
   });
 

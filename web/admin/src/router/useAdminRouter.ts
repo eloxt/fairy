@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 
-export type AdminTabId = 'models' | 'connections' | 'users' | 'system' | 'usage';
+export type AdminTabId = 'models' | 'connections' | 'skills' | 'users' | 'system' | 'usage';
 
 export type AdminRoute =
   | { kind: 'login' }
@@ -9,7 +9,7 @@ export type AdminRoute =
 
 export const ADMIN_BASE_PATH = '/admin';
 
-const VALID_TABS: readonly AdminTabId[] = ['models', 'connections', 'users', 'system', 'usage'];
+const VALID_TABS: readonly AdminTabId[] = ['models', 'connections', 'skills', 'users', 'system', 'usage'];
 
 export function isAdminTab(segment: string): segment is AdminTabId {
   return (VALID_TABS as readonly string[]).includes(segment);
