@@ -274,6 +274,17 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		capabilityOverview = preCatalog.RenderCapabilityOverview()
 	}
 
+	var schedSkillsBlock string
+	var schedActiveSkillCount int
+	if s.skillsProv != nil {
+		if sb, cnt, sErr := s.skillsProv.ResolveSkillsBlockForTurn(ctx, in.UserID, in.Bot.ID, in.Schedule.Instruction); sErr != nil {
+			slog.Warn("resolve_skills_block_failed", "user_id", in.UserID, "bot_id", in.Bot.ID, "err", sErr)
+		} else {
+			schedSkillsBlock = sb
+			schedActiveSkillCount = cnt
+		}
+	}
+
 	asmOut, err := s.assembler.AssembleScheduled(ctx, chatctx.AssembleScheduledInput{
 		UserID:             in.UserID,
 		Bot:                in.Bot,
@@ -283,6 +294,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		Timezone:           in.Schedule.Timezone,
 		ScheduledFor:       in.ScheduledFor,
 		CapabilityOverview: capabilityOverview,
+		SkillsBlock:        schedSkillsBlock,
 		SilentIfNoChange:   in.Schedule.SilentIfNoChange,
 		Now:                s.now(),
 	})
@@ -296,11 +308,30 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		tracker.setTopicSegmentID(asmOut.SegmentID)
 	}
 
+	initialLoadedTools := append([]string(nil), asmOut.LoadedTools...)
+	if schedActiveSkillCount > 0 && model.SupportsTools {
+		var added bool
+		initialLoadedTools, added = agent.AppendMonotonicLoadedTools(initialLoadedTools, agent.BuiltinSkillReadToolIDs()...)
+		if added && asmOut.SegmentID != "" {
+			tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, initialLoadedTools, nil); uErr != nil {
+				slog.Warn("persist_topic_segment_loaded_tools_failed",
+					"user_id", in.UserID,
+					"bot_id", in.Bot.ID,
+					"segment_id", asmOut.SegmentID,
+					"err", uErr.Error(),
+				)
+			}
+			cancel()
+		}
+	}
+
 	turnExecCtx := agent.ExecutionContext{
 		UserID:             in.UserID,
 		BotID:              in.Bot.ID,
 		RunID:              runID,
 		SegmentID:          asmOut.SegmentID,
+		CurrentUserMessage: in.Schedule.Instruction,
 		AssistantMessageID: "",
 		Timezone:           resolveResumeTimezone(bgCtx, s.store, in.UserID, asmOut.ActiveTimezone, in.Schedule.Timezone),
 		Model:              model,
@@ -308,7 +339,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		Unattended:         true,
 		SilentIfNoChange:   in.Schedule.SilentIfNoChange,
 		ApprovalTTL:        defaultScheduledApprovalTTL,
-		LoadedTools:        asmOut.LoadedTools,
+		LoadedTools:        initialLoadedTools,
 		LegacyEagerTools:   s.legacyEagerTools,
 		Metadata: map[string]any{
 			"timezone":        in.Schedule.Timezone,
@@ -335,7 +366,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		SystemDynamic:              asmOut.SystemDynamic,
 		Messages:                   asmOut.Messages,
 		MaxSteps:                   agent.DefaultMaxSteps,
-		InitialLoadedTools:         asmOut.LoadedTools,
+		InitialLoadedTools:         initialLoadedTools,
 		OverflowManager:            s.overflowMgr,
 		ContextHardBudgetTokens:    asmOut.HardBudgetTokens,
 		InitialToolWatermark:       asmOut.ToolOutputsClearedThrough,
@@ -841,6 +872,17 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 	emailContentBuilder.WriteString(bodyText)
 	wrappedEmail := email.WrapUntrustedEmailContent(emailContentBuilder.String())
 
+	var emailSkillsBlock string
+	var emailActiveSkillCount int
+	if s.skillsProv != nil {
+		if sb, cnt, sErr := s.skillsProv.ResolveSkillsBlockForTurn(ctx, in.UserID, in.Bot.ID, in.Automation.Instruction); sErr != nil {
+			slog.Warn("resolve_skills_block_failed", "user_id", in.UserID, "bot_id", in.Bot.ID, "err", sErr)
+		} else {
+			emailSkillsBlock = sb
+			emailActiveSkillCount = cnt
+		}
+	}
+
 	asmOut, err := s.assembler.AssembleEmailTrigger(ctx, chatctx.AssembleEmailTriggerInput{
 		UserID:             in.UserID,
 		Bot:                in.Bot,
@@ -853,6 +895,7 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 		MessageID:          in.Email.MessageID,
 		WrappedEmail:       wrappedEmail,
 		CapabilityOverview: capabilityOverview,
+		SkillsBlock:        emailSkillsBlock,
 		SilentIfNoChange:   in.Automation.SilentIfNoChange,
 		Now:                s.now(),
 	})
@@ -866,11 +909,23 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 		tracker.setTopicSegmentID(asmOut.SegmentID)
 	}
 
+	initialLoadedTools := append([]string(nil), asmOut.LoadedTools...)
+	if emailActiveSkillCount > 0 && model.SupportsTools {
+		var added bool
+		initialLoadedTools, added = agent.AppendMonotonicLoadedTools(initialLoadedTools, agent.BuiltinSkillReadToolIDs()...)
+		if added && asmOut.SegmentID != "" {
+			tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, initialLoadedTools, nil)
+			cancel()
+		}
+	}
+
 	turnExecCtx := agent.ExecutionContext{
 		UserID:             in.UserID,
 		BotID:              in.Bot.ID,
 		RunID:              runID,
 		SegmentID:          asmOut.SegmentID,
+		CurrentUserMessage: in.Automation.Instruction,
 		AssistantMessageID: "",
 		Timezone:           resolveResumeTimezone(bgCtx, s.store, in.UserID, asmOut.ActiveTimezone, userTZ),
 		Model:              model,
@@ -879,7 +934,7 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 		UsageCallType:      protocol.CallTypeEmailTrigger,
 		SilentIfNoChange:   in.Automation.SilentIfNoChange,
 		ApprovalTTL:        defaultScheduledApprovalTTL,
-		LoadedTools:        asmOut.LoadedTools,
+		LoadedTools:        initialLoadedTools,
 		LegacyEagerTools:   s.legacyEagerTools,
 		Metadata: map[string]any{
 			"unattended":          true,
@@ -907,7 +962,7 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 		SystemDynamic:              asmOut.SystemDynamic,
 		Messages:                   asmOut.Messages,
 		MaxSteps:                   agent.DefaultMaxSteps,
-		InitialLoadedTools:         asmOut.LoadedTools,
+		InitialLoadedTools:         initialLoadedTools,
 		OverflowManager:            s.overflowMgr,
 		ContextHardBudgetTokens:    asmOut.HardBudgetTokens,
 		InitialToolWatermark:       asmOut.ToolOutputsClearedThrough,

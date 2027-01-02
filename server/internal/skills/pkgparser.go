@@ -3,6 +3,7 @@ package skills
 import (
 	"bytes"
 	"compress/flate"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -140,9 +141,37 @@ func parseZipPackage(filename string, raw []byte) (ParsedPackage, error) {
 
 		ext := strings.ToLower(path.Ext(e.Path))
 		_, isForceBinary := forceBinaryExts[ext]
-		isValidText := !isForceBinary && utf8.Valid(e.Data) && bytes.IndexByte(e.Data, 0) < 0
+		isValidUTF8Text := utf8.Valid(e.Data) && bytes.IndexByte(e.Data, 0) < 0
+		isUnderAssets := strings.HasPrefix(strings.ToLower(e.Path), "assets/")
 
-		if isValidText {
+		if !isUnderAssets {
+			// Per PRD §2.1: all companion files outside assets/* must be pure UTF-8 text (stored in files_json).
+			if isForceBinary || !isValidUTF8Text {
+				return ParsedPackage{}, httpx.NewError(
+					http.StatusBadRequest,
+					protocol.ErrSkillCompanionFileInvalid,
+					fmt.Sprintf("companion file %q outside assets/ must be valid UTF-8 text (place binary templates under assets/)", e.Path),
+				)
+			}
+			normalizedText := NormalizeTextNewlines(string(e.Data))
+			if len(normalizedText) > protocol.SkillMaxCompanionFileBytes || utf8.RuneCountInString(normalizedText) > protocol.SkillMaxCompanionFileRunes {
+				return ParsedPackage{}, httpx.NewError(
+					http.StatusBadRequest,
+					protocol.ErrSkillCompanionFileInvalid,
+					fmt.Sprintf("companion text file %q exceeds 256 KiB / 60,000 characters limit", e.Path),
+				)
+			}
+			files = append(files, store.SkillFile{
+				FilePath:  e.Path,
+				Content:   normalizedText,
+				SizeBytes: len(normalizedText),
+			})
+			continue
+		}
+
+		// Under assets/*: explicit binary templates (or non-UTF-8 files, e.g. legacy-encoded .csv)
+		// route to skill_assets; valid UTF-8 non-force-binary text files (including UTF-8 .csv) route to files_json.
+		if !isForceBinary && isValidUTF8Text {
 			normalizedText := NormalizeTextNewlines(string(e.Data))
 			if len(normalizedText) > protocol.SkillMaxCompanionFileBytes || utf8.RuneCountInString(normalizedText) > protocol.SkillMaxCompanionFileRunes {
 				return ParsedPackage{}, httpx.NewError(
@@ -237,14 +266,90 @@ func findEOCDOffset(buf []byte) int {
 	return -1
 }
 
+// AuditSkillZipArchive performs the shared hardened Central Directory pre-check and streaming
+// decompression audit for chat-uploaded .zip / .skill archives (reused by attachment.parseSkillArchiveAttachment).
+// It enforces identical security guardrails to ParsePackage (ZIP64/encryption/symlink/special-node/
+// traversal/colon/control-char/case-collision/200-entry/35-MiB streaming cap without office compression-ratio
+// false positives) and verifies that a root (or single-top-dir wrapped) SKILL.md entrypoint exists.
+func AuditSkillZipArchive(ctx context.Context, archive []byte) error {
+	if len(archive) == 0 {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillMissingEntrypoint, "uploaded skill package is empty")
+	}
+	if len(archive) > protocol.SkillMaxPackageBytes {
+		return httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrSkillPackageTooLarge, "skill package exceeds 20 MiB limit")
+	}
+	rawEntries, err := extractSafeZipEntriesWithContext(ctx, archive)
+	if err != nil {
+		return err
+	}
+	entries, _ := unwrapSingleTopDirectory(rawEntries)
+	skillCount := 0
+	for _, e := range entries {
+		if strings.EqualFold(e.Path, "SKILL.md") {
+			skillCount++
+		}
+	}
+	if skillCount == 0 {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillMissingEntrypoint, "skill archive must contain SKILL.md at the package root")
+	}
+	if skillCount > 1 {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, "archive contains duplicate SKILL.md entries")
+	}
+	return nil
+}
+
+// validateRawZipEntryPath guards EVERY central-directory entry (including directory and noise entries)
+// against path traversal, drive colons, backslashes, leading slashes, and control characters
+// BEFORE skipping directories or stripping OS/build noise.
+func validateRawZipEntryPath(raw string) error {
+	if raw == "" {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, "empty ZIP entry path")
+	}
+	if strings.ContainsAny(raw, "\\:") {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("unsafe ZIP entry path %q: backslashes and colons are forbidden", raw))
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("unsafe ZIP entry path %q: control characters are forbidden", raw))
+		}
+	}
+	if strings.HasPrefix(raw, "/") {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("unsafe ZIP entry path %q: leading slash is forbidden", raw))
+	}
+	trimmed := raw
+	for strings.HasPrefix(trimmed, "./") {
+		trimmed = strings.TrimPrefix(trimmed, "./")
+	}
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	if trimmed == "" {
+		// Allow bare "./" root directory entry if present, otherwise reject.
+		if strings.Trim(raw, "./") == "" && raw != "." && raw != ".." {
+			return nil
+		}
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("unsafe ZIP entry path %q", raw))
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("unsafe ZIP entry path %q: disallowed path segment", raw))
+		}
+	}
+	return nil
+}
+
 // extractSafeZipEntries reads and validates the ZIP Central Directory directly, enforcing:
 // - non-ZIP64, non-encrypted entries only
 // - <= 200 total central directory entries
 // - zero symlinks or Unix device/FIFO/socket nodes
+// - strict unsafe path pre-check on ALL entries (including directory & noise entries)
 // - noise directory/file stripping (__MACOSX, .DS_Store, .git, node_modules, __pycache__, .venv, etc.)
 // - strict POSIX relative path guard (no .., \, :, leading /, control chars, depth <= 5, len <= 180)
+// - case-insensitive duplicate/collision path rejection
 // - streaming total uncompressed byte cap <= 35 MiB (zip-bomb defense)
 func extractSafeZipEntries(archive []byte) ([]rawZipEntry, error) {
+	return extractSafeZipEntriesWithContext(context.Background(), archive)
+}
+
+func extractSafeZipEntriesWithContext(ctx context.Context, archive []byte) ([]rawZipEntry, error) {
 	if len(archive) < 22 {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, "invalid or truncated ZIP archive")
 	}
@@ -277,11 +382,15 @@ func extractSafeZipEntries(archive []byte) ([]rawZipEntry, error) {
 	}
 
 	entries := make([]rawZipEntry, 0, totalEntries)
+	seenLower := make(map[string]string, totalEntries)
 	var totalUncompressed int64
 	ptr := cdOffset
 	cdEnd := cdOffset + cdSize
 
 	for i := 0; i < totalEntries; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, "ZIP security audit timed out")
+		}
 		if ptr+46 > cdEnd || ptr+46 > len(archive) {
 			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, "truncated ZIP central directory entry")
 		}
@@ -322,12 +431,18 @@ func extractSafeZipEntries(archive []byte) ([]rawZipEntry, error) {
 			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillUnsafeArchiveEntry, fmt.Sprintf("special filesystem entries are forbidden (%q)", rawName))
 		}
 
+		// Pre-validate EVERY entry path (including directories and noise like ../../.DS_Store)
+		// before skipping directories or stripping OS/build noise.
+		if err := validateRawZipEntryPath(rawName); err != nil {
+			return nil, err
+		}
+
 		// Skip explicit directory entries.
 		if strings.HasSuffix(rawName, "/") || (unixMode == 0x4000 && uncompSize == 0) {
 			continue
 		}
 
-		// Strip well-known OS/build noise BEFORE strict path validation (e.g. __MACOSX/._SKILL.md).
+		// Strip well-known OS/build noise after unsafe path guard (e.g. __MACOSX/._SKILL.md).
 		if isArchiveNoisePath(rawName) {
 			continue
 		}
@@ -339,6 +454,16 @@ func extractSafeZipEntries(archive []byte) ([]rawZipEntry, error) {
 		if isArchiveNoisePath(cleanPath) {
 			continue
 		}
+
+		lowerPath := strings.ToLower(cleanPath)
+		if prev, dup := seenLower[lowerPath]; dup {
+			return nil, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrSkillUnsafeArchiveEntry,
+				fmt.Sprintf("archive contains case-colliding entries %q and %q", prev, cleanPath),
+			)
+		}
+		seenLower[lowerPath] = cleanPath
 
 		// Declared header check (defense in depth; real limit enforced while streaming below).
 		if int64(uncompSize) > protocol.SkillMaxUncompressedBytes || totalUncompressed+int64(uncompSize) > protocol.SkillMaxUncompressedBytes {

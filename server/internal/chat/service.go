@@ -1738,6 +1738,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		RunID:              rs.runID,
 		SegmentID:          asmOut.SegmentID,
 		UserMessageID:      userMsg.ID,
+		CurrentUserMessage: userMsg.Content,
 		AssistantMessageID: "",
 		Timezone:           resolvedTZ,
 		Model:              model,

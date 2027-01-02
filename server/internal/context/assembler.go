@@ -1857,6 +1857,7 @@ type AssembleScheduledInput struct {
 	ScheduledFor       time.Time
 	Now                time.Time
 	CapabilityOverview string
+	SkillsBlock        string
 	SilentIfNoChange   bool
 }
 
@@ -2001,9 +2002,16 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		triggerPrompt += "\n\n[Silent Monitoring Mode]\nThis routine has silent_if_no_change=true. If everything is normal, there are no anomalies, and there is nothing new that requires notifying the user, output ONLY <fairy_no_output/> and nothing else so the user is not disturbed. Only produce a visible message when there is an actionable update or anomaly to report."
 	}
 
+	var schedDynParts []string
+	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
+		schedDynParts = append(schedDynParts, capBlk)
+	}
+	if skBlk := strings.TrimSpace(in.SkillsBlock); skBlk != "" {
+		schedDynParts = append(schedDynParts, skBlk)
+	}
 	schedTC := store.MessageTurnContext{
 		MemoryBlock:  RenderHotMemoriesBlock(globalHot, botHot),
-		DynamicBlock: WrapXMLBlock("available_capabilities", in.CapabilityOverview),
+		DynamicBlock: strings.Join(schedDynParts, "\n\n"),
 	}
 	schedUserMsg := ApplyTurnContextToChatMessage(llm.ChatMessage{
 		Role:    llm.RoleUser,
@@ -2045,6 +2053,7 @@ type AssembleEmailTriggerInput struct {
 	WrappedEmail       string
 	Now                time.Time
 	CapabilityOverview string
+	SkillsBlock        string
 	SilentIfNoChange   bool
 }
 
@@ -2181,9 +2190,16 @@ func (a *Assembler) AssembleEmailTrigger(ctx stdctx.Context, in AssembleEmailTri
 		triggerPrompt += "\n\n[Silent Monitoring Mode]\nThis email rule has silent_if_no_change=true. If this email does not actually require notifying the user, output ONLY <fairy_no_output/> and nothing else so the user is not disturbed."
 	}
 
+	var emailDynParts []string
+	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
+		emailDynParts = append(emailDynParts, capBlk)
+	}
+	if skBlk := strings.TrimSpace(in.SkillsBlock); skBlk != "" {
+		emailDynParts = append(emailDynParts, skBlk)
+	}
 	emailTC := store.MessageTurnContext{
 		MemoryBlock:  RenderHotMemoriesBlock(globalHot, botHot),
-		DynamicBlock: WrapXMLBlock("available_capabilities", in.CapabilityOverview),
+		DynamicBlock: strings.Join(emailDynParts, "\n\n"),
 	}
 	emailUserMsg := ApplyTurnContextToChatMessage(llm.ChatMessage{
 		Role:    llm.RoleUser,

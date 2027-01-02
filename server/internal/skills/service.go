@@ -81,10 +81,13 @@ func (s *Service) CreateGlobalSkill(ctx context.Context, req protocol.CreateSkil
 }
 
 func (s *Service) ImportGlobalSkill(ctx context.Context, filename string, raw []byte, overwrite bool, isEnabled *bool) (protocol.SkillDetailDTO, bool, error) {
-	return s.importSkill(ctx, protocol.SkillScopeGlobal, "", "", protocol.SkillCreatedByAdmin, filename, raw, overwrite, isEnabled)
+	return s.importSkill(ctx, protocol.SkillScopeGlobal, "", "", protocol.SkillCreatedByImport, filename, raw, overwrite, isEnabled, nil)
 }
 
 func (s *Service) UpdateGlobalSkill(ctx context.Context, skillID string, req protocol.UpdateSkillRequest) (protocol.SkillDetailDTO, error) {
+	if req.ExpectedVersion == nil {
+		return protocol.SkillDetailDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "expected_version is required when updating a global skill")
+	}
 	sk, assets, err := s.store.GetSkillByID(ctx, skillID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -198,11 +201,21 @@ func (s *Service) CreateBotSkill(ctx context.Context, userID, botID string, crea
 	return dto, nil
 }
 
+type skillImportOverrides struct {
+	Name        string
+	Description string
+	Slug        string
+}
+
 func (s *Service) ImportBotSkill(ctx context.Context, userID, botID string, filename string, raw []byte, overwrite bool, isEnabled *bool) (protocol.SkillDetailDTO, bool, error) {
+	return s.importBotSkillWithOverrides(ctx, userID, botID, filename, raw, overwrite, isEnabled, nil)
+}
+
+func (s *Service) importBotSkillWithOverrides(ctx context.Context, userID, botID string, filename string, raw []byte, overwrite bool, isEnabled *bool, overrides *skillImportOverrides) (protocol.SkillDetailDTO, bool, error) {
 	if err := s.ensureBotOwned(ctx, userID, botID); err != nil {
 		return protocol.SkillDetailDTO{}, false, err
 	}
-	dto, created, err := s.importSkill(ctx, protocol.SkillScopeBot, userID, botID, protocol.SkillCreatedByImport, filename, raw, overwrite, isEnabled)
+	dto, created, err := s.importSkill(ctx, protocol.SkillScopeBot, userID, botID, protocol.SkillCreatedByImport, filename, raw, overwrite, isEnabled, overrides)
 	if err != nil {
 		return protocol.SkillDetailDTO{}, false, err
 	}
@@ -382,10 +395,35 @@ func (s *Service) importSkill(
 	raw []byte,
 	overwrite bool,
 	isEnabled *bool,
+	overrides *skillImportOverrides,
 ) (protocol.SkillDetailDTO, bool, error) {
 	pkg, err := ParsePackage(filename, raw)
 	if err != nil {
 		return protocol.SkillDetailDTO{}, false, err
+	}
+	if overrides != nil {
+		changed := false
+		if n := strings.TrimSpace(overrides.Name); n != "" {
+			pkg.Name = n
+			changed = true
+		}
+		if d := strings.TrimSpace(overrides.Description); d != "" {
+			pkg.Description = d
+			changed = true
+		}
+		if sl := strings.TrimSpace(overrides.Slug); sl != "" {
+			validatedSlug, sErr := ValidateExplicitSlug(sl)
+			if sErr != nil {
+				return protocol.SkillDetailDTO{}, false, sErr
+			}
+			pkg.Slug = validatedSlug
+			changed = true
+		}
+		if changed {
+			if vErr := ValidateSkillDraft(pkg.Name, pkg.Slug, pkg.Description, pkg.Content, pkg.Meta, pkg.Files, pkg.Assets); vErr != nil {
+				return protocol.SkillDetailDTO{}, false, vErr
+			}
+		}
 	}
 
 	existing, _, findErr := s.store.GetSkillBySlug(ctx, scope, ownerUserID, botID, pkg.Slug)
@@ -731,11 +769,43 @@ func isExplicitlyMentioned(lowerMsg string, sk store.Skill) bool {
 	if lowerMsg == "" {
 		return false
 	}
-	if sk.Slug != "" && strings.Contains(lowerMsg, "/"+strings.ToLower(sk.Slug)) {
+	if sk.Slug != "" && hasExplicitSlashSlugMention(lowerMsg, strings.ToLower(sk.Slug)) {
 		return true
 	}
 	if name := strings.ToLower(strings.TrimSpace(sk.Name)); name != "" && strings.Contains(lowerMsg, name) {
 		return true
+	}
+	return false
+}
+
+func hasExplicitSlashSlugMention(lowerMsg, lowerSlug string) bool {
+	needle := "/" + lowerSlug
+	start := 0
+	for start < len(lowerMsg) {
+		idx := strings.Index(lowerMsg[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(needle)
+		beforeOK := true
+		if pos > 0 {
+			b := lowerMsg[pos-1]
+			if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '/' || b == '.' || b == '_' || b == '-' {
+				beforeOK = false
+			}
+		}
+		afterOK := true
+		if end < len(lowerMsg) {
+			a := lowerMsg[end]
+			if (a >= 'a' && a <= 'z') || (a >= '0' && a <= '9') || a == '_' || a == '-' {
+				afterOK = false
+			}
+		}
+		if beforeOK && afterOK {
+			return true
+		}
+		start = pos + 1
 	}
 	return false
 }

@@ -303,6 +303,13 @@ func ValidateSkillDraft(
 		if err != nil {
 			return err
 		}
+		if !strings.HasPrefix(strings.ToLower(cleanPath), "assets/") {
+			return httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrSkillAssetInvalid,
+				fmt.Sprintf("binary asset %q must be placed under assets/", cleanPath),
+			)
+		}
 		lower := strings.ToLower(cleanPath)
 		if _, dup := seenLowerPaths[lower]; dup {
 			return httpx.NewError(http.StatusBadRequest, protocol.ErrSkillAssetInvalid, fmt.Sprintf("duplicate asset path %q", cleanPath))
@@ -338,9 +345,9 @@ func ValidateSkillDraft(
 		)
 	}
 
-	// Credential leak gate.
-	textsToScan := make([]string, 0, 2+len(files))
-	textsToScan = append(textsToScan, descTrim, contentTrim)
+	// Credential leak gate (scans name, description, instructions, and all companion text files).
+	textsToScan := make([]string, 0, 3+len(files))
+	textsToScan = append(textsToScan, nameTrim, descTrim, contentTrim)
 	for _, f := range files {
 		textsToScan = append(textsToScan, f.Content)
 	}

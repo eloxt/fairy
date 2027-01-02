@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -147,20 +149,89 @@ func (p *SkillToolProvider) InspectTool(ctx context.Context, execCtx agent.Execu
 				})
 			}
 			if strings.TrimSpace(args.PackageAttachmentID) != "" {
+				attID := strings.TrimSpace(args.PackageAttachmentID)
 				fields = append(fields, protocol.ToolApprovalFieldDTO{
 					Label: httpx.LocaleText(ctx, "导入附件", "Package Attachment"),
-					Value: strings.TrimSpace(args.PackageAttachmentID),
+					Value: attID,
 				})
+				if p.svc != nil && p.svc.attSvc != nil {
+					if att, data, rErr := p.svc.attSvc.ReadAttachmentBytes(ctx, execCtx.UserID, attID); rErr == nil && att.BotID == execCtx.BotID {
+						if pkg, pErr := ParsePackage(att.Filename, data); pErr == nil {
+							fields = append(fields, protocol.ToolApprovalFieldDTO{
+								Label: httpx.LocaleText(ctx, "附件文件名", "Package Filename"),
+								Value: att.Filename,
+							})
+							if strings.TrimSpace(args.Name) == "" && strings.TrimSpace(pkg.Name) != "" {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label: httpx.LocaleText(ctx, "包内技能名称", "Package Skill Name"),
+									Value: pkg.Name,
+								})
+							}
+							if strings.TrimSpace(args.Slug) == "" && strings.TrimSpace(pkg.Slug) != "" {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label: httpx.LocaleText(ctx, "包内标识", "Package Slug"),
+									Value: pkg.Slug,
+								})
+							}
+							if strings.TrimSpace(args.Description) == "" && strings.TrimSpace(pkg.Description) != "" {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label: httpx.LocaleText(ctx, "包内触发说明", "Package Description"),
+									Value: pkg.Description,
+								})
+							}
+							if len(pkg.Meta.AdaptationHints) > 0 {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label: httpx.LocaleText(ctx, "适配提示", "Adaptation Hints"),
+									Value: strings.Join(pkg.Meta.AdaptationHints, ", "),
+								})
+							}
+							if strings.TrimSpace(pkg.Content) != "" {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label:      httpx.LocaleText(ctx, "包内指令正文 (SKILL.md)", "Package Instructions (SKILL.md)"),
+									Value:      strings.TrimSpace(pkg.Content),
+									Expandable: true,
+								})
+							}
+							for _, pf := range pkg.Files {
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label:      fmt.Sprintf("%s: %s", httpx.LocaleText(ctx, "包内附属文件", "Package Companion File"), pf.FilePath),
+									Value:      pf.Content,
+									Expandable: true,
+								})
+							}
+							if len(pkg.Assets) > 0 {
+								assetLines := make([]string, 0, len(pkg.Assets))
+								for _, pa := range pkg.Assets {
+									assetLines = append(assetLines, fmt.Sprintf("%s (%s, %d bytes)", pa.Path, pa.MIMEType, pa.SizeBytes))
+								}
+								fields = append(fields, protocol.ToolApprovalFieldDTO{
+									Label:      httpx.LocaleText(ctx, "包内模板资产", "Package Binary Assets"),
+									Value:      strings.Join(assetLines, "\n"),
+									Expandable: true,
+								})
+							}
+						}
+					}
+				}
 			}
 			if strings.TrimSpace(args.Content) != "" {
-				preview := strings.TrimSpace(args.Content)
-				if len([]rune(preview)) > 2000 {
-					preview = string([]rune(preview)[:2000]) + "\n..."
-				}
 				fields = append(fields, protocol.ToolApprovalFieldDTO{
 					Label:      httpx.LocaleText(ctx, "指令正文", "Instructions"),
-					Value:      preview,
+					Value:      strings.TrimSpace(args.Content),
 					Expandable: true,
+				})
+			}
+			for _, f := range args.Files {
+				fields = append(fields, protocol.ToolApprovalFieldDTO{
+					Label:      fmt.Sprintf("%s: %s", httpx.LocaleText(ctx, "附属文件", "Companion File"), strings.TrimSpace(f.FilePath)),
+					Value:      f.Content,
+					Expandable: true,
+				})
+			}
+			if len(args.ExcludeFilePaths) > 0 {
+				fields = append(fields, protocol.ToolApprovalFieldDTO{
+					Label: httpx.LocaleText(ctx, "移除附属文件", "Remove Companion Files"),
+					Value: strings.Join(args.ExcludeFilePaths, ", "),
 				})
 			}
 			insp.HumanFields = fields
@@ -409,6 +480,7 @@ func (p *SkillToolProvider) execReadSearch(ctx context.Context, execCtx agent.Ex
 	}
 
 	lowerQ := strings.ToLower(query)
+	lowerMsg := strings.ToLower(execCtx.CurrentUserMessage)
 	matchesQuery := func(sk store.Skill) bool {
 		if lowerQ == "" {
 			return true
@@ -424,6 +496,9 @@ func (p *SkillToolProvider) execReadSearch(ctx context.Context, execCtx agent.Ex
 
 	var results []searchItem
 	for _, sk := range botSkills {
+		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
+			continue
+		}
 		if !matchesQuery(sk) {
 			continue
 		}
@@ -442,6 +517,9 @@ func (p *SkillToolProvider) execReadSearch(ctx context.Context, execCtx agent.Ex
 	}
 	for _, sk := range globalSkills {
 		if _, overridden := botEnabledSlugs[sk.Slug]; overridden {
+			continue
+		}
+		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
 			continue
 		}
 		if !matchesQuery(sk) {
@@ -564,6 +642,13 @@ func (p *SkillToolProvider) resolveReadableSkill(ctx context.Context, execCtx ag
 	if ident == "" {
 		return store.Skill{}, nil, fmt.Errorf("skill identifier (slug or UUID) is required")
 	}
+	lowerMsg := strings.ToLower(execCtx.CurrentUserMessage)
+	checkManualInvocationGate := func(sk store.Skill) error {
+		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
+			return fmt.Errorf("skill %q has disable-model-invocation enabled and can only be read when the user explicitly mentions /%s or its name in the current message", sk.Slug, sk.Slug)
+		}
+		return nil
+	}
 
 	// 1. Try lookup by exact UUID first.
 	if sk, assets, err := p.svc.store.GetSkillByID(ctx, ident); err == nil {
@@ -574,11 +659,17 @@ func (p *SkillToolProvider) resolveReadableSkill(ctx context.Context, execCtx ag
 			if !sk.IsEnabled && !includeDisabled {
 				return store.Skill{}, nil, fmt.Errorf("skill %q is disabled; pass include_disabled=true if the user asked to view or edit it", sk.Slug)
 			}
+			if gateErr := checkManualInvocationGate(sk); gateErr != nil {
+				return store.Skill{}, nil, gateErr
+			}
 			return sk, assets, nil
 		}
 		if sk.Scope == protocol.SkillScopeGlobal {
 			if !sk.IsEnabled {
 				return store.Skill{}, nil, fmt.Errorf("skill %q is not enabled", sk.Slug)
+			}
+			if gateErr := checkManualInvocationGate(sk); gateErr != nil {
+				return store.Skill{}, nil, gateErr
 			}
 			return sk, assets, nil
 		}
@@ -588,11 +679,17 @@ func (p *SkillToolProvider) resolveReadableSkill(ctx context.Context, execCtx ag
 	slug := strings.ToLower(strings.TrimPrefix(ident, "/"))
 	if sk, assets, err := p.svc.store.GetSkillBySlug(ctx, protocol.SkillScopeBot, execCtx.UserID, execCtx.BotID, slug); err == nil {
 		if sk.IsEnabled || includeDisabled {
+			if gateErr := checkManualInvocationGate(sk); gateErr != nil {
+				return store.Skill{}, nil, gateErr
+			}
 			return sk, assets, nil
 		}
 	}
 	if sk, assets, err := p.svc.store.GetSkillBySlug(ctx, protocol.SkillScopeGlobal, "", "", slug); err == nil {
 		if sk.IsEnabled {
+			if gateErr := checkManualInvocationGate(sk); gateErr != nil {
+				return store.Skill{}, nil, gateErr
+			}
 			return sk, assets, nil
 		}
 	}
@@ -618,25 +715,17 @@ func (p *SkillToolProvider) execSave(ctx context.Context, execCtx agent.Executio
 		if att.BotID != execCtx.BotID {
 			return agent.ToolExecutionResult{Content: "attachment not found in this assistant conversation", IsError: true}, nil
 		}
-		detail, created, err := p.svc.ImportBotSkill(ctx, execCtx.UserID, execCtx.BotID, att.Filename, data, args.Overwrite, args.IsEnabled)
+		var overrides *skillImportOverrides
+		if strings.TrimSpace(args.Name) != "" || strings.TrimSpace(args.Description) != "" || strings.TrimSpace(args.Slug) != "" {
+			overrides = &skillImportOverrides{
+				Name:        strings.TrimSpace(args.Name),
+				Description: strings.TrimSpace(args.Description),
+				Slug:        strings.TrimSpace(args.Slug),
+			}
+		}
+		detail, created, err := p.svc.importBotSkillWithOverrides(ctx, execCtx.UserID, execCtx.BotID, att.Filename, data, args.Overwrite, args.IsEnabled, overrides)
 		if err != nil {
 			return agent.ToolExecutionResult{Content: formatToolError(err), IsError: true}, nil
-		}
-		// Apply optional caller overrides (name / description / slug) when provided alongside package_attachment_id.
-		if strings.TrimSpace(args.Name) != "" || strings.TrimSpace(args.Description) != "" || strings.TrimSpace(args.Slug) != "" {
-			updReq := protocol.UpdateSkillRequest{ExpectedVersion: &detail.Version}
-			if n := strings.TrimSpace(args.Name); n != "" {
-				updReq.Name = &n
-			}
-			if d := strings.TrimSpace(args.Description); d != "" {
-				updReq.Description = &d
-			}
-			if sl := strings.TrimSpace(args.Slug); sl != "" {
-				updReq.Slug = &sl
-			}
-			if updated, uErr := p.svc.UpdateBotSkill(ctx, execCtx.UserID, execCtx.BotID, detail.ID, updReq); uErr == nil {
-				detail = updated
-			}
 		}
 		out, _ := json.Marshal(map[string]any{
 			"ok":               true,
@@ -746,17 +835,30 @@ func (p *SkillToolProvider) execSave(ctx context.Context, execCtx agent.Executio
 		var appErr *httpx.AppError
 		if args.Overwrite && errors.As(err, &appErr) && appErr.Code == protocol.ErrSkillSlugConflict {
 			targetSlug := slug
-			if targetSlug == "" {
+			if targetSlug != "" {
+				if validated, vErr := ValidateExplicitSlug(targetSlug); vErr == nil {
+					targetSlug = validated
+				}
+			} else {
 				targetSlug = NormalizeSlug(name)
 			}
-			if existing, _, gErr := p.svc.store.GetSkillBySlug(ctx, protocol.SkillScopeBot, execCtx.UserID, execCtx.BotID, targetSlug); gErr == nil {
+			if existing, existingAssets, gErr := p.svc.store.GetSkillBySlug(ctx, protocol.SkillScopeBot, execCtx.UserID, execCtx.BotID, targetSlug); gErr == nil {
+				replaceFiles := args.Files
+				if replaceFiles == nil {
+					replaceFiles = []protocol.CreateSkillFileInput{}
+				}
+				var deleteAssetPaths []string
+				for _, a := range existingAssets {
+					deleteAssetPaths = append(deleteAssetPaths, a.Path)
+				}
 				updReq := protocol.UpdateSkillRequest{
 					Name:             &name,
 					Description:      &desc,
 					Content:          &body,
 					FrontmatterMeta:  fmMeta,
-					Files:            args.Files,
+					Files:            replaceFiles,
 					ExcludeFilePaths: args.ExcludeFilePaths,
+					DeleteAssetPaths: deleteAssetPaths,
 					IsEnabled:        args.IsEnabled,
 				}
 				updated, uErr := p.svc.UpdateBotSkill(ctx, execCtx.UserID, execCtx.BotID, existing.ID, updReq)
@@ -945,10 +1047,49 @@ func shouldAppendNoDesktopRuntimeNote(execCtx agent.ExecutionContext, sk store.S
 	return false
 }
 
+var reSkillContentTag = regexp.MustCompile(`(?i)<\s*/?\s*skill_content`)
+
+func stripInvisibleSkillChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x200B && r <= 0x200F: // ZWSP, ZWNJ, ZWJ, LRM, RLM
+			return -1
+		case r >= 0x202A && r <= 0x202E: // Bidi override controls
+			return -1
+		case r >= 0x2060 && r <= 0x206F: // Word joiner / invisible operators / bidi isolates
+			return -1
+		case r == 0xFEFF: // BOM / ZWNBSP
+			return -1
+		case r == 0x00AD: // Soft hyphen
+			return -1
+		case unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+// NeutralizeSkillContentTags neutralizes any case/whitespace/invisible-char variant of
+// <skill_content or </skill_content inside skill bodies, companion files, and attachment previews.
+func NeutralizeSkillContentTags(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := stripInvisibleSkillChars(s)
+	return reSkillContentTag.ReplaceAllStringFunc(cleaned, func(match string) string {
+		if strings.HasPrefix(match, "<") {
+			return "&lt;" + match[1:]
+		}
+		return match
+	})
+}
+
 func wrapSkillContentFence(slug, scope string, version int, body string) string {
+	safeBody := NeutralizeSkillContentTags(strings.TrimSpace(body))
 	return fmt.Sprintf(
 		"<skill_content slug=%q scope=%q version=\"%d\" note=%q>\n%s\n</skill_content>",
-		slug, scope, version, skillContentSecurityNote, strings.TrimSpace(body),
+		slug, scope, version, skillContentSecurityNote, safeBody,
 	)
 }
 

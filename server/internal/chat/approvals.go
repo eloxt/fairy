@@ -580,15 +580,17 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 				callID = "appr_" + claimedRow.OperationID
 			}
 			execTimezone := s.resolveApprovalTimezone(ctx, userID, claimedRow.ContinuationStateEnc)
+			execUserMsg := s.resolveApprovalCurrentUserMessage(claimedRow.ContinuationStateEnc)
 			var execMeta map[string]any
 			if execTimezone != "" {
 				execMeta = map[string]any{"timezone": execTimezone}
 			}
 			_, execRes, rErr := s.registry.Execute(toolCtx, agent.ExecutionContext{
-				UserID:   userID,
-				BotID:    claimedRow.BotID,
-				Timezone: execTimezone,
-				Metadata: execMeta,
+				UserID:             userID,
+				BotID:              claimedRow.BotID,
+				Timezone:           execTimezone,
+				CurrentUserMessage: execUserMsg,
+				Metadata:           execMeta,
 			}, llm.ToolCall{
 				ID:        callID,
 				Name:      claimedRow.ToolName,
@@ -1307,6 +1309,21 @@ func (s *Service) resolveApprovalTimezone(ctx context.Context, userID, continuat
 	return resolveResumeTimezone(ctx, s.store, userID, snapshotTZ)
 }
 
+func (s *Service) resolveApprovalCurrentUserMessage(continuationStateEnc string) string {
+	if strings.TrimSpace(continuationStateEnc) == "" {
+		return ""
+	}
+	plain, err := config.DecryptSecret(s.secretKey, continuationStateEnc)
+	if err != nil {
+		return ""
+	}
+	var cont approvalContinuation
+	if json.Unmarshal([]byte(plain), &cont) != nil {
+		return ""
+	}
+	return cont.Pending.CurrentUserMessage
+}
+
 func (s *Service) resolveApprovalLocale(ctx context.Context, continuationStateEnc string) string {
 	if httpx.HasLocaleInContext(ctx) {
 		return httpx.LocaleFromContext(ctx)
@@ -1494,6 +1511,7 @@ func (s *Service) executeApprovalResumeRun(
 		RunID:                 rs.runID,
 		SegmentID:             segID,
 		UserMessageID:         cont.UserMessageID,
+		CurrentUserMessage:    cont.Pending.CurrentUserMessage,
 		AssistantMessageID:    execAsstID,
 		Timezone:              resolveResumeTimezone(bgCtx, s.store, bot.UserID, cont.Pending.Timezone),
 		Model:                 model,

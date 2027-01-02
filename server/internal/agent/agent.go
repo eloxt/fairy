@@ -37,6 +37,7 @@ type ExecutionContext struct {
 	RunID               string
 	SegmentID           string
 	UserMessageID       string
+	CurrentUserMessage  string
 	AssistantMessageID  string
 	Timezone            string
 	Model               store.Model
@@ -166,6 +167,7 @@ type PendingApproval struct {
 	FreezeToolExpansion       bool                            `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                          `json:"compaction_state,omitempty"`
 	Timezone                  string                          `json:"timezone,omitempty"`
+	CurrentUserMessage        string                          `json:"current_user_message,omitempty"`
 	SentBubbleCount           int                             `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID       string                          `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary   string                          `json:"last_notification_summary,omitempty"`
@@ -196,6 +198,7 @@ type PendingQuestion struct {
 	FreezeToolExpansion       bool                           `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                         `json:"compaction_state,omitempty"`
 	Timezone                  string                         `json:"timezone,omitempty"`
+	CurrentUserMessage        string                         `json:"current_user_message,omitempty"`
 	SentBubbleCount           int                            `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID       string                         `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary   string                         `json:"last_notification_summary,omitempty"`
@@ -233,6 +236,7 @@ type PendingBrowserHandoff struct {
 	FreezeToolExpansion       bool                        `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                      `json:"compaction_state,omitempty"`
 	Timezone                  string                      `json:"timezone,omitempty"`
+	CurrentUserMessage        string                      `json:"current_user_message,omitempty"`
 	SentBubbleCount           int                         `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID       string                      `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary   string                      `json:"last_notification_summary,omitempty"`
@@ -1458,6 +1462,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 						CompactionState:           req.CompactionState,
 						Timezone:                  execCtx.Timezone,
+						CurrentUserMessage:        execCtx.CurrentUserMessage,
 						SentBubbleCount:           sentBubbleCount,
 						LastBubbleMessageID:       lastBubbleMessageID,
 						LastNotificationSummary:   lastSendNotificationSummary,
@@ -1571,6 +1576,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 					CompactionState:           req.CompactionState,
 					Timezone:                  execCtx.Timezone,
+					CurrentUserMessage:        execCtx.CurrentUserMessage,
 					SentBubbleCount:           sentBubbleCount,
 					LastBubbleMessageID:       lastBubbleMessageID,
 					LastNotificationSummary:   lastSendNotificationSummary,
@@ -1614,6 +1620,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 					CompactionState:           req.CompactionState,
 					Timezone:                  execCtx.Timezone,
+					CurrentUserMessage:        execCtx.CurrentUserMessage,
 					SentBubbleCount:           sentBubbleCount,
 					LastBubbleMessageID:       lastBubbleMessageID,
 					LastNotificationSummary:   lastSendNotificationSummary,

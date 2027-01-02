@@ -279,7 +279,7 @@ func readSkillImportUpload(w http.ResponseWriter, r *http.Request) (filename str
 			return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "failed to read uploaded file")
 		}
 		if len(data) == 0 {
-			return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "uploaded skill package is empty")
+			return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillMissingEntrypoint, "uploaded skill package is empty")
 		}
 		if len(data) > protocol.SkillMaxPackageBytes {
 			return "", nil, false, nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrSkillPackageTooLarge, "skill package exceeds 20 MB limit")
@@ -300,7 +300,7 @@ func readSkillImportUpload(w http.ResponseWriter, r *http.Request) (filename str
 		return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "failed to read request body")
 	}
 	if len(data) == 0 {
-		return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "uploaded skill package is empty")
+		return "", nil, false, nil, httpx.NewError(http.StatusBadRequest, protocol.ErrSkillMissingEntrypoint, "uploaded skill package is empty")
 	}
 	if len(data) > protocol.SkillMaxPackageBytes {
 		return "", nil, false, nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrSkillPackageTooLarge, "skill package exceeds 20 MB limit")

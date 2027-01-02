@@ -220,3 +220,63 @@ func TestV45Skills_DetectsSkillPackageAttachment(t *testing.T) {
 		t.Fatalf("expected CurrentTurnHasSkillPackage=true for .zip skill attachment")
 	}
 }
+
+func TestV45Skills_ScheduledAndEmailTriggerInjectSkillsWithoutBustingSystemPrefix(t *testing.T) {
+	_, _, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC)
+
+	skillsBlk := "<available_skills>\nActive skills for this assistant.\n- daily-ops (\"Daily Ops\"): Summarize daily infrastructure alerts\n</available_skills>"
+
+	schedWithout, err := asm.AssembleScheduled(ctx, AssembleScheduledInput{
+		UserID: "user-1", Bot: bot, Model: model,
+		Title: "Morning Ops", Instruction: "Check daily alerts", Timezone: "Asia/Shanghai",
+		ScheduledFor: now, Now: now, CapabilityOverview: "Tools: skill_read",
+	})
+	if err != nil {
+		t.Fatalf("AssembleScheduled without skills: %v", err)
+	}
+	schedWith, err := asm.AssembleScheduled(ctx, AssembleScheduledInput{
+		UserID: "user-1", Bot: bot, Model: model,
+		Title: "Morning Ops", Instruction: "Check daily alerts", Timezone: "Asia/Shanghai",
+		ScheduledFor: now, Now: now, CapabilityOverview: "Tools: skill_read",
+		SkillsBlock: skillsBlk,
+	})
+	if err != nil {
+		t.Fatalf("AssembleScheduled with skills: %v", err)
+	}
+	if schedWith.SystemPrefix != schedWithout.SystemPrefix {
+		t.Fatalf("AssembleScheduled SystemPrefix must stay byte-identical when SkillsBlock is injected")
+	}
+	schedUser := schedWith.Messages[len(schedWith.Messages)-1].Content
+	if !strings.Contains(schedUser, "daily-ops") || !strings.Contains(schedUser, "<available_skills>") {
+		t.Fatalf("AssembleScheduled missing injected SkillsBlock in user message:\n%s", schedUser)
+	}
+
+	emailWithout, err := asm.AssembleEmailTrigger(ctx, AssembleEmailTriggerInput{
+		UserID: "user-1", Bot: bot, Model: model,
+		Title: "Inbox Triage", Instruction: "Summarize urgent alerts", AccountEmail: "ops@fairy.test",
+		Folder: "INBOX", UID: 42, WrappedEmail: "<untrusted_email_content>Alert</untrusted_email_content>",
+		Now: now, CapabilityOverview: "Tools: skill_read",
+	})
+	if err != nil {
+		t.Fatalf("AssembleEmailTrigger without skills: %v", err)
+	}
+	emailWith, err := asm.AssembleEmailTrigger(ctx, AssembleEmailTriggerInput{
+		UserID: "user-1", Bot: bot, Model: model,
+		Title: "Inbox Triage", Instruction: "Summarize urgent alerts", AccountEmail: "ops@fairy.test",
+		Folder: "INBOX", UID: 42, WrappedEmail: "<untrusted_email_content>Alert</untrusted_email_content>",
+		Now: now, CapabilityOverview: "Tools: skill_read",
+		SkillsBlock: skillsBlk,
+	})
+	if err != nil {
+		t.Fatalf("AssembleEmailTrigger with skills: %v", err)
+	}
+	if emailWith.SystemPrefix != emailWithout.SystemPrefix {
+		t.Fatalf("AssembleEmailTrigger SystemPrefix must stay byte-identical when SkillsBlock is injected")
+	}
+	emailUser := emailWith.Messages[len(emailWith.Messages)-1].Content
+	if !strings.Contains(emailUser, "daily-ops") || !strings.Contains(emailUser, "<available_skills>") {
+		t.Fatalf("AssembleEmailTrigger missing injected SkillsBlock in user message:\n%s", emailUser)
+	}
+}
