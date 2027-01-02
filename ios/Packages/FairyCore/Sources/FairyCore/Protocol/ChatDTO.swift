@@ -999,6 +999,7 @@ public enum SyncEntityType: FairyWireEnum {
     case scheduledSend
     case emailAutomation
     case browserHandoff
+    case skill
     case unknown(String)
 
     public init(wireValue: String) {
@@ -1016,6 +1017,7 @@ public enum SyncEntityType: FairyWireEnum {
         case "scheduled_send": self = .scheduledSend
         case "email_automation": self = .emailAutomation
         case "browser_handoff": self = .browserHandoff
+        case "skill": self = .skill
         default: self = .unknown(wireValue)
         }
     }
@@ -1035,6 +1037,7 @@ public enum SyncEntityType: FairyWireEnum {
         case .scheduledSend: return "scheduled_send"
         case .emailAutomation: return "email_automation"
         case .browserHandoff: return "browser_handoff"
+        case .skill: return "skill"
         case .unknown(let value): return value
         }
     }
@@ -1187,6 +1190,7 @@ public enum UserEventType: FairyWireEnum {
     case browserHandoffUpdated
     case browserHandoffRequired
     case browserHandoffResolved
+    case botSkillsUpdated
     case unknown(String)
 
     public init(wireValue: String) {
@@ -1211,6 +1215,7 @@ public enum UserEventType: FairyWireEnum {
         case "browser_handoff_updated": self = .browserHandoffUpdated
         case "browser_handoff_required", "browser_handoff.required": self = .browserHandoffRequired
         case "browser_handoff_resolved", "browser_handoff.resolved": self = .browserHandoffResolved
+        case "bot_skills_updated": self = .botSkillsUpdated
         default: self = .unknown(wireValue)
         }
     }
@@ -1237,6 +1242,7 @@ public enum UserEventType: FairyWireEnum {
         case .browserHandoffUpdated: return "browser_handoff_updated"
         case .browserHandoffRequired: return "browser_handoff_required"
         case .browserHandoffResolved: return "browser_handoff_resolved"
+        case .botSkillsUpdated: return "bot_skills_updated"
         case .unknown(let value): return value
         }
     }

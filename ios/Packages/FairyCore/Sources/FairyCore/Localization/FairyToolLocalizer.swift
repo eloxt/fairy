@@ -295,6 +295,12 @@ public enum FairyToolLocalizer {
             key = "tool.field.site_origin"
         case "files", "upload_files", "上传文件", "文件":
             key = "tool.field.files"
+        case "skill_name", "技能名称":
+            key = "tool.field.skill_name"
+        case "description", "触发说明":
+            key = "tool.field.description"
+        case "diff", "变更内容":
+            key = "tool.field.diff"
         default:
             key = nil
         }
@@ -556,6 +562,12 @@ public enum FairyToolLocalizer {
             return "tool.title.browser_upload_file"
         case "browser_request_human":
             return "tool.title.browser_request_human"
+        case "skill_read":
+            return "tool.title.skill_read"
+        case "skill_save":
+            return "tool.title.skill_save"
+        case "skill_delete":
+            return "tool.title.skill_delete"
         default:
             return nil
         }
