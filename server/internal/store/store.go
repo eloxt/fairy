@@ -671,4 +671,16 @@ type Store interface {
 	BumpWaitingBrowserHandoffsEpoch(ctx context.Context, userID, clientInstanceID string, sessionEpoch int, now time.Time) ([]BrowserHandoff, error)
 	CancelBrowserHandoff(ctx context.Context, userID, handoffID string, now time.Time) (BrowserHandoff, bool, error)
 	ExpireOverdueBrowserHandoffs(ctx context.Context, now time.Time, limit int) ([]BrowserHandoff, error)
+
+	// V4.5 Phase 1: Cloud-native Global & Per-Bot Skills System (skills + skill_assets).
+	CreateSkill(ctx context.Context, sk Skill, assets []SkillAsset) (Skill, []SkillAsset, error)
+	GetSkillByID(ctx context.Context, id string) (Skill, []SkillAsset, error)
+	GetSkillBySlug(ctx context.Context, scope protocol.SkillScope, ownerUserID, botID, slug string) (Skill, []SkillAsset, error)
+	ListGlobalSkills(ctx context.Context, enabledOnly bool) ([]Skill, map[string]int, error)
+	ListBotSkills(ctx context.Context, ownerUserID, botID string, enabledOnly bool) ([]Skill, map[string]int, error)
+	UpdateSkill(ctx context.Context, sk Skill, expectedVersion *int, replaceAssets bool, newAssets []SkillAsset, deleteAssetPaths []string) (Skill, []SkillAsset, error)
+	DeleteSkill(ctx context.Context, id string, expectedVersion *int) (Skill, error)
+	GetSkillAssetByPath(ctx context.Context, skillID, assetPath string) (SkillAsset, error)
+	ListSkillAssets(ctx context.Context, skillID string, includeData bool) ([]SkillAsset, error)
+	FindAttachedByBotSHA256(ctx context.Context, userID, botID, sha256Hex string) (Attachment, error)
 }
