@@ -170,7 +170,7 @@ public enum QuickChatPickerAction: Equatable {
 
 /// Top-left `30pt` Liquid Glass (`NSGlassEffectView(.regular)` on macOS 26+, `.hudWindow` on 14–15,
 /// solid `surfaceElevatedNS` under Reduce Transparency) chip displaying:
-/// `[18×18pt r4 app icon] AppName · First line snippet…` (or marquee dimensions / protected warning).
+/// `[18×18pt r4 app icon] AppName · First line snippet…` (or marquee dimensions).
 @MainActor
 public final class QuickChatPickerChipView: NSView {
     private let solidBackdrop = NSView()
@@ -182,7 +182,6 @@ public final class QuickChatPickerChipView: NSView {
 
     private var cachedAppName: String = ""
     private var cachedSnippet: String = ""
-    private var cachedIsProtected: Bool = false
     private var cachedIsDimensions: Bool = false
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
@@ -314,23 +313,14 @@ public final class QuickChatPickerChipView: NSView {
         appIcon: NSImage?,
         appName: String,
         snippet: String,
-        isProtected: Bool = false,
         isMonospaceDimensions: Bool = false
     ) -> CGSize {
         cachedAppName = appName
         cachedSnippet = snippet
-        cachedIsProtected = isProtected
         cachedIsDimensions = isMonospaceDimensions
 
-        if isProtected {
-            let symbol = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: nil)
-            symbol?.isTemplate = true
-            iconImageView.image = symbol
-            iconImageView.contentTintColor = FairyTheme.semanticDangerNS
-        } else {
-            iconImageView.contentTintColor = nil
-            iconImageView.image = appIcon
-        }
+        iconImageView.contentTintColor = nil
+        iconImageView.image = appIcon
 
         rebuildAttributedTitle()
         refreshChrome()
@@ -355,13 +345,12 @@ public final class QuickChatPickerChipView: NSView {
                     attributes: [.font: font, .foregroundColor: FairyTheme.inkPrimaryNS]
                 ))
             } else {
-                let nameColor = cachedIsProtected ? FairyTheme.semanticDangerNS : FairyTheme.inkPrimaryNS
                 if !cachedAppName.isEmpty {
                     result.append(NSAttributedString(
                         string: cachedAppName,
                         attributes: [
                             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                            .foregroundColor: nameColor,
+                            .foregroundColor: FairyTheme.inkPrimaryNS,
                         ]
                     ))
                 }
@@ -379,7 +368,7 @@ public final class QuickChatPickerChipView: NSView {
                         string: cachedSnippet,
                         attributes: [
                             .font: NSFont.systemFont(ofSize: 13, weight: .regular),
-                            .foregroundColor: cachedIsProtected ? FairyTheme.semanticDangerNS : FairyTheme.inkSecondaryNS,
+                            .foregroundColor: FairyTheme.inkSecondaryNS,
                         ]
                     ))
                 }
@@ -450,7 +439,6 @@ public final class QuickChatPickerCanvasView: NSView {
     private var lastHintLayoutWidth: CGFloat = 0
 
     private var currentHighlightLocalRect: CGRect?
-    private var isProtectedHighlight: Bool = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -499,6 +487,10 @@ public final class QuickChatPickerCanvasView: NSView {
         applyHintPillColors()
     }
 
+    public override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        nil
+    }
+
     public func setAvatarImage(_ image: NSImage?) {
         avatarImageView.image = image
     }
@@ -514,10 +506,8 @@ public final class QuickChatPickerCanvasView: NSView {
 
     public func updateHighlight(
         localRect: CGRect?,
-        isProtected: Bool,
         animated: Bool
     ) {
-        isProtectedHighlight = isProtected
         guard let rect = localRect, rect.width >= 2, rect.height >= 2 else {
             currentHighlightLocalRect = nil
             highlightBoxLayer.isHidden = true
@@ -555,7 +545,6 @@ public final class QuickChatPickerCanvasView: NSView {
         appIcon: NSImage?,
         appName: String,
         snippet: String,
-        isProtected: Bool,
         isMonospaceDimensions: Bool,
         selectionLocalRect: CGRect
     ) {
@@ -563,7 +552,6 @@ public final class QuickChatPickerCanvasView: NSView {
             appIcon: appIcon,
             appName: appName,
             snippet: snippet,
-            isProtected: isProtected,
             isMonospaceDimensions: isMonospaceDimensions
         )
         let frame = QuickChatPickerGeometry.chipFrame(
@@ -615,22 +603,17 @@ public final class QuickChatPickerCanvasView: NSView {
     private func applyHighlightColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
-            if isProtectedHighlight {
-                highlightBoxLayer.strokeColor = FairyTheme.semanticDangerNS.withAlphaComponent(0.72).cgColor
-                highlightBoxLayer.fillColor = FairyTheme.semanticDangerNS.withAlphaComponent(0.08).cgColor
-            } else {
-                // Strictly 100% pure neutral gray (R == G == B) — zero system blue!
-                // Light: stroke rgba(23,23,23,0.48) / fill rgba(0,0,0,0.06)
-                // Dark:  stroke rgba(255,255,255,0.56) / fill rgba(255,255,255,0.08)
-                let stroke = isDark
-                    ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.56)
-                    : NSColor(srgbRed: 23.0 / 255.0, green: 23.0 / 255.0, blue: 23.0 / 255.0, alpha: 0.48)
-                let fill = isDark
-                    ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.08)
-                    : NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.06)
-                highlightBoxLayer.strokeColor = stroke.cgColor
-                highlightBoxLayer.fillColor = fill.cgColor
-            }
+            // Strictly 100% pure neutral gray (R == G == B) — zero system blue!
+            // Light: stroke rgba(23,23,23,0.48) / fill rgba(0,0,0,0.06)
+            // Dark:  stroke rgba(255,255,255,0.56) / fill rgba(255,255,255,0.08)
+            let stroke = isDark
+                ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.56)
+                : NSColor(srgbRed: 23.0 / 255.0, green: 23.0 / 255.0, blue: 23.0 / 255.0, alpha: 0.48)
+            let fill = isDark
+                ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.08)
+                : NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.06)
+            highlightBoxLayer.strokeColor = stroke.cgColor
+            highlightBoxLayer.fillColor = fill.cgColor
             highlightBoxLayer.lineWidth = 1.5
         }
     }
@@ -692,6 +675,10 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        nil
+    }
+
     override func mouseMoved(with event: NSEvent) {
         onMouseMoved?(NSEvent.mouseLocation)
     }
@@ -728,7 +715,7 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
 /// Manages one borderless transparent `NSPanel` per active `NSScreen` for QuickChat V2.0 Stage 1:
 /// - Tracks pointer across displays at 60–120Hz with a `28×28pt` static 3D Bot avatar (`BotAvatarMacStaticCache`, 0 `MTKView`)
 /// - Coordinates with `QuickChatElementProbeEngine` for live AX/window highlighting + Liquid Glass chip
-/// - Handles single-click element pick, `>= 5pt` manual drag marquee with `ForbiddenTargets` overlap guard,
+/// - Handles single-click element pick, `>= 5pt` manual drag marquee,
 ///   pure keyboard direct-type escape hatch, and `Esc` / right-click cancel.
 /// - Preserves locked selection outline (`ignoresMouseEvents = true`) with docked 3D Bot sprite during Stage 2.
 @MainActor
@@ -736,7 +723,6 @@ public final class QuickChatPickerOverlayController {
     private struct LockedStage2VisualState {
         let appKitRect: CGRect
         let bot: BotDTO?
-        let isProtected: Bool
         let isCustomRegion: Bool
     }
 
@@ -771,6 +757,7 @@ public final class QuickChatPickerOverlayController {
     private var clickGeneration: UInt64 = 0
     private var isResolvingClick: Bool = false
     private var fadeGeneration: UInt64 = 0
+    private var extraExcludedWindowIDs: Set<CGWindowID> = []
 
     private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var globalMouseMoveMonitor: Any?
@@ -836,7 +823,8 @@ public final class QuickChatPickerOverlayController {
         bot: BotDTO?,
         axGranted: Bool,
         screenRecordingGranted: Bool,
-        initialPointerLocation: CGPoint? = nil
+        initialPointerLocation: CGPoint? = nil,
+        extraExcludedWindowIDs: Set<CGWindowID> = []
     ) {
         fadeGeneration &+= 1
         dragSnapshotGeneration &+= 1
@@ -845,6 +833,7 @@ public final class QuickChatPickerOverlayController {
         self.activeBot = bot
         self.axGranted = axGranted
         self.screenRecordingGranted = screenRecordingGranted
+        self.extraExcludedWindowIDs = extraExcludedWindowIDs
         self.isActive = true
         self.isLockedForStage2 = false
         self.lockedStage2State = nil
@@ -856,8 +845,9 @@ public final class QuickChatPickerOverlayController {
         self.lastAppliedCancelEpoch = probeEngine.currentCancelEpoch
         self.lastAppliedProbeGeneration = 0
 
+        LiveQuickChatAXElementReader.ensureInProcessEnhancedAccessibilityEnabled()
         rebuildOverlayPanels()
-        probeEngine.setExcludedWindowIDs(overlayWindowNumbers)
+        probeEngine.setExcludedWindowIDs(overlayWindowNumbers.union(extraExcludedWindowIDs))
         installMonitorsIfNeeded()
 
         let pointer = initialPointerLocation ?? NSEvent.mouseLocation
@@ -887,7 +877,6 @@ public final class QuickChatPickerOverlayController {
     public func lockSelectionForStage2(
         appKitRect: CGRect,
         bot: BotDTO?,
-        isProtected: Bool,
         isCustomRegion: Bool = false
     ) {
         fadeGeneration &+= 1
@@ -903,7 +892,6 @@ public final class QuickChatPickerOverlayController {
         lockedStage2State = LockedStage2VisualState(
             appKitRect: appKitRect,
             bot: bot ?? activeBot,
-            isProtected: isProtected,
             isCustomRegion: isCustomRegion
         )
         probeEngine.cancelAll()
@@ -936,7 +924,7 @@ public final class QuickChatPickerOverlayController {
                     width: visualScreenRect.width,
                     height: visualScreenRect.height
                 )
-                panel.canvasView.updateHighlight(localRect: localRect, isProtected: isProtected, animated: false)
+                panel.canvasView.updateHighlight(localRect: localRect, animated: false)
                 let dockedScreen = QuickChatPickerGeometry.dockedAvatarFrame(
                     forLockedRect: visualScreenRect,
                     inScreenFrame: panel.screenFrame
@@ -949,7 +937,7 @@ public final class QuickChatPickerOverlayController {
                 )
                 panel.canvasView.updateCursorAvatar(localFrame: dockedLocal, visible: true)
             } else {
-                panel.canvasView.updateHighlight(localRect: nil, isProtected: false, animated: false)
+                panel.canvasView.updateHighlight(localRect: nil, animated: false)
                 panel.canvasView.updateCursorAvatar(localFrame: nil, visible: false)
             }
             panel.orderFrontRegardless()
@@ -1029,6 +1017,7 @@ public final class QuickChatPickerOverlayController {
             panel.close()
         }
         panels.removeAll()
+        extraExcludedWindowIDs = []
         probeEngine.setExcludedWindowIDs([])
     }
 
@@ -1133,7 +1122,7 @@ public final class QuickChatPickerOverlayController {
         guard !isResolvingClick else { return }
 
         // Reuse lastProbeResult ONLY if epoch matches, its frame contains click point, AND a lightweight
-        // top-window security re-check confirms no protected/private or new window appeared (TOCTOU guard: R2-P1-2).
+        // top-window re-check confirms the top window has not changed beneath the cursor (TOCTOU guard).
         let currentEpoch = probeEngine.currentCancelEpoch
         if let last = lastProbeResult,
            last.cancelEpoch == currentEpoch,
@@ -1146,10 +1135,6 @@ public final class QuickChatPickerOverlayController {
             ) {
             case .valid:
                 onAction?(.clickedElement(last, pointerAppKitPoint: appKitPoint))
-                return
-            case let .protectedWindow(protectedResult):
-                lastProbeResult = protectedResult
-                onAction?(.clickedElement(protectedResult, pointerAppKitPoint: appKitPoint))
                 return
             case .staleWindowChanged:
                 break
@@ -1263,7 +1248,7 @@ public final class QuickChatPickerOverlayController {
 
         guard let result else {
             for panel in panels {
-                panel.canvasView.updateHighlight(localRect: nil, isProtected: false, animated: false)
+                panel.canvasView.updateHighlight(localRect: nil, animated: false)
                 panel.canvasView.hideChip()
             }
             return
@@ -1271,12 +1256,7 @@ public final class QuickChatPickerOverlayController {
 
         let appIcon = Self.appIcon(forPID: result.ownerPID, bundleID: result.bundleID)
         let chipName = result.appName.isEmpty ? l10n.localized("quickchat.v2.picker.screen_region") : result.appName
-        let chipSnippet: String
-        if result.isProtected {
-            chipSnippet = l10n.localized("quickchat.v2.picker.protected_target")
-        } else {
-            chipSnippet = result.snippet
-        }
+        let chipSnippet = result.snippet
 
         for panel in panels {
             if panel.screenFrame.intersects(result.appKitFrame) {
@@ -1292,19 +1272,17 @@ public final class QuickChatPickerOverlayController {
                 )
                 panel.canvasView.updateHighlight(
                     localRect: localRect,
-                    isProtected: result.isProtected,
                     animated: true
                 )
                 panel.canvasView.updateChip(
                     appIcon: appIcon,
                     appName: chipName,
                     snippet: chipSnippet,
-                    isProtected: result.isProtected,
                     isMonospaceDimensions: false,
                     selectionLocalRect: localRect
                 )
             } else {
-                panel.canvasView.updateHighlight(localRect: nil, isProtected: false, animated: false)
+                panel.canvasView.updateHighlight(localRect: nil, animated: false)
                 panel.canvasView.hideChip()
             }
         }
@@ -1355,7 +1333,7 @@ public final class QuickChatPickerOverlayController {
     private func handleScreenParametersChanged() {
         if isActive {
             rebuildOverlayPanels()
-            probeEngine.setExcludedWindowIDs(overlayWindowNumbers)
+            probeEngine.setExcludedWindowIDs(overlayWindowNumbers.union(extraExcludedWindowIDs))
             for panel in panels {
                 panel.orderFrontRegardless()
             }
@@ -1366,7 +1344,6 @@ public final class QuickChatPickerOverlayController {
             lockSelectionForStage2(
                 appKitRect: locked.appKitRect,
                 bot: locked.bot,
-                isProtected: locked.isProtected,
                 isCustomRegion: locked.isCustomRegion
             )
         }
@@ -1411,17 +1388,6 @@ public final class QuickChatPickerOverlayController {
     }
 
     private func renderMarquee(appKitRect: CGRect) {
-        let primaryH = QuickChatCoordinateSpace.primaryScreenHeight()
-        let validation: QuickChatMarqueeValidation
-        if let cached = cachedDragWindows {
-            validation = probeEngine.validateMarquee(
-                appKitRect: appKitRect,
-                primaryScreenHeight: primaryH,
-                cachedWindows: cached
-            )
-        } else {
-            validation = probeEngine.validateMarquee(appKitRect: appKitRect, primaryScreenHeight: primaryH)
-        }
         let dimsLabel = "\(Int(appKitRect.width.rounded())) × \(Int(appKitRect.height.rounded()))"
 
         for panel in panels {
@@ -1435,30 +1401,17 @@ public final class QuickChatPickerOverlayController {
                 )
                 panel.canvasView.updateHighlight(
                     localRect: localRect,
-                    isProtected: validation.isProtected,
                     animated: false
                 )
-                if validation.isProtected {
-                    panel.canvasView.updateChip(
-                        appIcon: nil,
-                        appName: validation.protectedAppName ?? l10n.localized("quickchat.v2.picker.protected_window"),
-                        snippet: l10n.localized("quickchat.v2.picker.protected_marquee"),
-                        isProtected: true,
-                        isMonospaceDimensions: false,
-                        selectionLocalRect: localRect
-                    )
-                } else {
-                    panel.canvasView.updateChip(
-                        appIcon: nil,
-                        appName: dimsLabel,
-                        snippet: "",
-                        isProtected: false,
-                        isMonospaceDimensions: true,
-                        selectionLocalRect: localRect
-                    )
-                }
+                panel.canvasView.updateChip(
+                    appIcon: nil,
+                    appName: dimsLabel,
+                    snippet: "",
+                    isMonospaceDimensions: true,
+                    selectionLocalRect: localRect
+                )
             } else {
-                panel.canvasView.updateHighlight(localRect: nil, isProtected: false, animated: false)
+                panel.canvasView.updateHighlight(localRect: nil, animated: false)
                 panel.canvasView.hideChip()
             }
         }

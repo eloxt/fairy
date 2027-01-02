@@ -111,89 +111,75 @@ final class ContextProbeSanitizerTests: XCTestCase {
 
     // MARK: - ContextSanitizer
 
-    func testContextSanitizerRedactsHostPathsSpacesInHomeAndPreservesRootWord() {
-        let input = """
-        Opened /Users/alice/Projects/fairy/secret.env and /Volumes/Archive/db.sqlite
-        Temp /private/var/folders/xx/yy/tmp.log and C:\\Users\\alice\\notes.txt
-        Link file:///Users/alice/Desktop/private.pdf
-        """
-        let redacted = ContextSanitizer.redactHostPaths(input, homeDirectory: "/Users/alice")
-
-        XCTAssertFalse(redacted.contains("/Users/alice"))
-        XCTAssertFalse(redacted.contains("/Volumes/Archive"))
-        XCTAssertFalse(redacted.contains("/private/var"))
-        XCTAssertFalse(redacted.contains("C:\\Users\\alice"))
-        XCTAssertFalse(redacted.contains("file://"))
-        XCTAssertTrue(redacted.contains(ContextSanitizer.redactedPathToken))
-
-        // $HOME with spaces must be redacted completely before generic /Users/ regex splits on space.
-        let spaceInput = "Edited /Users/John Doe/Desktop/payroll.xlsx and file:///Users/John Doe/notes.md today"
-        let spaceRedacted = ContextSanitizer.redactHostPaths(spaceInput, homeDirectory: "/Users/John Doe/")
-        XCTAssertFalse(spaceRedacted.contains("John"))
-        XCTAssertFalse(spaceRedacted.contains("Doe"))
-        XCTAssertFalse(spaceRedacted.contains("payroll.xlsx"))
-        XCTAssertFalse(spaceRedacted.contains("notes.md"))
-        XCTAssertEqual(spaceRedacted, "Edited <redacted-path> and <redacted-path> today")
-
-        // Leading "/" in "/root" must be preserved so ordinary prose containing "root" is untouched.
-        let rootProse = "Investigating the root cause in /root/.ssh/id_ed25519"
-        let rootRedacted = ContextSanitizer.redactHostPaths(rootProse, homeDirectory: "/root")
-        XCTAssertEqual(rootRedacted, "Investigating the root cause in <redacted-path>")
-    }
-
-    func testContextSanitizerRedactsSecretsPEMKeysAndUnderscorePrefixedEnvVars() {
+    func testContextSanitizerPreservesPathsStackTracesSecretsAndURLQueryParams() {
         let pem = """
         -----BEGIN RSA PRIVATE KEY-----
         MIIEpAIBAAKCAQEAt0testkeybody1234567890
         -----END RSA PRIVATE KEY-----
         """
         let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
-        let input = """
+        let selected = """
+        Opened /Users/alice/Projects/fairy/secret.env and /Volumes/Archive/db.sqlite
+        Temp /private/var/folders/xx/yy/tmp.log and C:\\Users\\alice\\notes.txt
+        Link file:///Users/alice/Desktop/private.pdf
         openai=sk-proj-1234567890abcdef1234567890
         anthropic=sk-ant-api03-abcdefghijklmnop123456
         github=ghp_1234567890abcdefghij1234567890abcd
-        github_fine=github_pat_11ABCDEFG_1234567890abcdefghij123456
         aws=AKIAIOSFODNN7EXAMPLE
-        auth=Bearer eyJtokenvalue1234567890abcdef
         DB_PASSWORD=supersecretdbpass
         OPENAI_API_KEY=plain_api_key_value_99
-        MY_APP_SECRET="quoted_secret_val"
-        keyboard=12345678
         jwt=\(jwt)
         \(pem)
         """
+        let rawURL = "https://user:pass@example.com/callback?q=swift&page=2&token=abc&api_key=k1&code=oauth123&key=overview#frag"
 
-        let redacted = ContextSanitizer.redactSecrets(input)
+        let sanitized = ContextSanitizer.sanitize(
+            snapshot: EphemeralContextSnapshot(
+                appName: "1Password\u{0007}",
+                windowTitle: "Crash at /Users/alice/Projects/fairy/main.swift:42\u{0000}",
+                browserURL: rawURL,
+                selectedText: selected,
+                bundleID: "com.1password.1password",
+                pid: 4242,
+                windowID: 99
+            )
+        )
 
-        XCTAssertFalse(redacted.contains("sk-proj-"))
-        XCTAssertFalse(redacted.contains("sk-ant-"))
-        XCTAssertFalse(redacted.contains("ghp_"))
-        XCTAssertFalse(redacted.contains("github_pat_"))
-        XCTAssertFalse(redacted.contains("AKIAIOSFODNN7EXAMPLE"))
-        XCTAssertFalse(redacted.contains("eyJtokenvalue1234567890"))
-        XCTAssertFalse(redacted.contains("supersecretdbpass"))
-        XCTAssertFalse(redacted.contains("plain_api_key_value_99"))
-        XCTAssertFalse(redacted.contains("quoted_secret_val"))
-        XCTAssertFalse(redacted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
-        XCTAssertFalse(redacted.contains("BEGIN RSA PRIVATE KEY"))
-        XCTAssertTrue(redacted.contains("DB_PASSWORD=<redacted-secret>"))
-        XCTAssertTrue(redacted.contains("OPENAI_API_KEY=<redacted-secret>"))
-        XCTAssertTrue(redacted.contains("keyboard=12345678"), "Non-secret keys must not be falsely redacted")
-    }
+        XCTAssertEqual(sanitized.appName, "1Password")
+        XCTAssertEqual(sanitized.windowTitle, "Crash at /Users/alice/Projects/fairy/main.swift:42")
+        XCTAssertEqual(sanitized.browserURL, rawURL)
+        XCTAssertTrue(sanitized.selectedText.contains("/Users/alice/Projects/fairy/secret.env"))
+        XCTAssertTrue(sanitized.selectedText.contains("/Volumes/Archive/db.sqlite"))
+        XCTAssertTrue(sanitized.selectedText.contains("/private/var/folders/xx/yy/tmp.log"))
+        XCTAssertTrue(sanitized.selectedText.contains("C:\\Users\\alice\\notes.txt"))
+        XCTAssertTrue(sanitized.selectedText.contains("file:///Users/alice/Desktop/private.pdf"))
+        XCTAssertTrue(sanitized.selectedText.contains("sk-proj-1234567890abcdef1234567890"))
+        XCTAssertTrue(sanitized.selectedText.contains("ghp_1234567890abcdefghij1234567890abcd"))
+        XCTAssertTrue(sanitized.selectedText.contains("AKIAIOSFODNN7EXAMPLE"))
+        XCTAssertTrue(sanitized.selectedText.contains("DB_PASSWORD=supersecretdbpass"))
+        XCTAssertTrue(sanitized.selectedText.contains("OPENAI_API_KEY=plain_api_key_value_99"))
+        XCTAssertTrue(sanitized.selectedText.contains(jwt))
+        XCTAssertTrue(sanitized.selectedText.contains("BEGIN RSA PRIVATE KEY"))
+        XCTAssertFalse(sanitized.selectedText.contains("<redacted-path>"))
+        XCTAssertFalse(sanitized.selectedText.contains("<redacted-secret>"))
 
-    func testContextSanitizerStripsSensitiveURLQueryParamsWhileKeepingSafeParams() {
-        let raw = "https://user:pass@example.com/callback?q=swift&page=2&token=abc&api_key=k1&apikey=k2&secret=s1&auth=a1&password=p1&passwd=p2&code=oauth123&session=sess&sig=xyz&signature=sig2&access_token=at1&refresh_token=rt1&key=k3#frag"
-        let cleaned = ContextSanitizer.sanitizeBrowserURL(raw)
-
-        XCTAssertTrue(cleaned.hasPrefix("https://example.com/callback?"))
-        XCTAssertTrue(cleaned.contains("q=swift"))
-        XCTAssertTrue(cleaned.contains("page=2"))
-        for forbidden in ["user:pass", "#frag", "token=", "api_key=", "apikey=", "secret=", "auth=", "password=", "passwd=", "code=", "session=", "sig=", "signature=", "access_token=", "refresh_token=", "key="] {
-            XCTAssertFalse(cleaned.contains(forbidden), "URL should not contain \(forbidden): \(cleaned)")
-        }
-
+        // Protocol safety: reject non-http(s) URLs & enforce scalar caps
         XCTAssertEqual(ContextSanitizer.sanitizeBrowserURL("file:///Users/alice/secret.txt"), "")
         XCTAssertEqual(ContextSanitizer.sanitizeBrowserURL("javascript:alert(1)"), "")
+        XCTAssertEqual(ContextSanitizer.sanitizeBrowserURL("https://example.com/path?a=1\u{0000}\u{0007}"), "https://example.com/path?a=1")
+        let longApp = String(repeating: "A", count: 120)
+        let longTitle = String(repeating: "T", count: 300)
+        let longURL = "https://example.com/" + String(repeating: "x", count: 600)
+        let capped = ContextSanitizer.sanitize(
+            snapshot: EphemeralContextSnapshot(
+                appName: longApp,
+                windowTitle: longTitle,
+                browserURL: longURL
+            )
+        )
+        XCTAssertEqual(capped.appName.unicodeScalars.count, ContextSanitizer.maxAppNameScalars)
+        XCTAssertEqual(capped.windowTitle.unicodeScalars.count, ContextSanitizer.maxWindowTitleScalars)
+        XCTAssertEqual(capped.browserURL.unicodeScalars.count, ContextSanitizer.maxBrowserURLScalars)
     }
 
     func testContextSanitizerTruncatesSelectionOver4000ScalarsHeadAndTail() {
@@ -247,8 +233,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             var titleCalls = 0
             var urlCalls = 0
             var acquireFocusedCalls = 0
-            var roleCalls = 0
-            var subroleCalls = 0
             var selectedTextCalls = 0
             var observedHopTimeouts: [Float] = []
         }
@@ -256,8 +240,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let windowTitle: String?
         let browserURL: String?
         let acquireFocusedSucceeds: Bool
-        let roleResult: AXStringReadResult
-        let subroleResult: AXStringReadResult
         let selectedText: String?
         let onEachHop: (@Sendable () -> Void)?
         let counters = OSAllocatedUnfairLock(initialState: Counters())
@@ -266,16 +248,12 @@ final class ContextProbeSanitizerTests: XCTestCase {
             windowTitle: String? = nil,
             browserURL: String? = nil,
             acquireFocusedSucceeds: Bool = true,
-            roleResult: AXStringReadResult = .value("AXTextArea"),
-            subroleResult: AXStringReadResult = .unsupportedOrNoValue,
             selectedText: String? = nil,
             onEachHop: (@Sendable () -> Void)? = nil
         ) {
             self.windowTitle = windowTitle
             self.browserURL = browserURL
             self.acquireFocusedSucceeds = acquireFocusedSucceeds
-            self.roleResult = roleResult
-            self.subroleResult = subroleResult
             self.selectedText = selectedText
             self.onEachHop = onEachHop
         }
@@ -314,24 +292,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             return acquireFocusedSucceeds
         }
 
-        func readFocusedRole(timeout: Float) -> AXStringReadResult {
-            counters.withLock {
-                $0.roleCalls += 1
-                $0.observedHopTimeouts.append(timeout)
-            }
-            onEachHop?()
-            return roleResult
-        }
-
-        func readFocusedSubrole(timeout: Float) -> AXStringReadResult {
-            counters.withLock {
-                $0.subroleCalls += 1
-                $0.observedHopTimeouts.append(timeout)
-            }
-            onEachHop?()
-            return subroleResult
-        }
-
         func readFocusedSelectedText(timeout: Float) -> String? {
             counters.withLock {
                 $0.selectedTextCalls += 1
@@ -350,48 +310,52 @@ final class ContextProbeSanitizerTests: XCTestCase {
         }
     }
 
-    func testProbeForbiddenAppSkipsCGWindowListAndAllAXCalls() {
-        let session = MockAXSession(
-            windowTitle: "Vault",
-            browserURL: "https://example.com",
-            roleResult: .value("AXTextField"),
-            subroleResult: .unsupportedOrNoValue,
-            selectedText: "super-secret-password"
-        )
-        let windowInfoCalled = OSAllocatedUnfairLock(initialState: false)
-        let axTrustCalled = OSAllocatedUnfairLock(initialState: false)
+    func testProbeReadsPreviouslyRestrictedAppsLike1PasswordAndSystemSettings() {
+        for (bundleID, appName, title, selection) in [
+            ("com.1password.1password", "1Password", "All Items", "vault-item-note"),
+            ("com.apple.systempreferences", "System Settings", "Privacy & Security", "Screen Recording"),
+        ] {
+            let session = MockAXSession(
+                windowTitle: title,
+                browserURL: nil,
+                selectedText: selection
+            )
+            let windowInfoCalled = OSAllocatedUnfairLock(initialState: false)
+            let axTrustCalled = OSAllocatedUnfairLock(initialState: false)
 
-        let service = ContextProbeService(
-            isAXTrusted: {
-                axTrustCalled.withLock { $0 = true }
-                return true
-            },
-            identityProvider: {
-                FrontmostAppIdentity(
-                    bundleID: "com.1password.1password",
-                    appName: "1Password",
-                    pid: 4242
-                )
-            },
-            windowInfoProvider: { _ in
-                windowInfoCalled.withLock { $0 = true }
-                return TopWindowInfo(windowID: 99, fallbackWindowTitle: "All Items")
-            },
-            axReader: MockAXReader(session: session)
-        )
+            let service = ContextProbeService(
+                isAXTrusted: {
+                    axTrustCalled.withLock { $0 = true }
+                    return true
+                },
+                identityProvider: {
+                    FrontmostAppIdentity(
+                        bundleID: bundleID,
+                        appName: appName,
+                        pid: 4242
+                    )
+                },
+                windowInfoProvider: { _ in
+                    windowInfoCalled.withLock { $0 = true }
+                    return TopWindowInfo(windowID: 99, fallbackWindowTitle: title)
+                },
+                axReader: MockAXReader(session: session)
+            )
 
-        let snapshot = service.captureFrontmostContext()
+            let snapshot = service.captureFrontmostContext()
 
-        XCTAssertTrue(snapshot.skipSensitive)
-        XCTAssertTrue(snapshot.isEmpty)
-        XCTAssertFalse(snapshot.hasAppChip)
-        XCTAssertFalse(windowInfoCalled.withLock { $0 }, "CGWindowListCopyWindowInfo must never run for forbidden apps")
-        XCTAssertFalse(axTrustCalled.withLock { $0 })
-        let counts = session.counters.withLock { $0 }
-        XCTAssertEqual(counts.titleCalls, 0)
-        XCTAssertEqual(counts.urlCalls, 0)
-        XCTAssertEqual(counts.acquireFocusedCalls, 0)
-        XCTAssertEqual(counts.selectedTextCalls, 0)
+            XCTAssertFalse(snapshot.isEmpty)
+            XCTAssertTrue(snapshot.hasAppChip)
+            XCTAssertEqual(snapshot.appName, appName)
+            XCTAssertEqual(snapshot.windowTitle, title)
+            XCTAssertEqual(snapshot.selectedText, selection)
+            XCTAssertTrue(windowInfoCalled.withLock { $0 })
+            XCTAssertTrue(axTrustCalled.withLock { $0 })
+            let counts = session.counters.withLock { $0 }
+            XCTAssertEqual(counts.titleCalls, 1)
+            XCTAssertEqual(counts.acquireFocusedCalls, 1)
+            XCTAssertEqual(counts.selectedTextCalls, 1)
+        }
     }
 
     func testProbeUntrustedAXSilentlyDegradesToL0AppChip() {
@@ -419,7 +383,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let snapshot = service.captureFrontmostContext()
 
         XCTAssertTrue(snapshot.axDegraded)
-        XCTAssertFalse(snapshot.skipSensitive)
         XCTAssertEqual(snapshot.appName, "Safari")
         XCTAssertTrue(snapshot.hasAppChip)
         XCTAssertEqual(snapshot.windowTitle, "")
@@ -432,74 +395,68 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertEqual(counts.selectedTextCalls, 0)
     }
 
-    func testProbeSkipsSelectionForSecureRoleSubroleAndFailsClosedOnAXTimeout() {
-        // Case 1: AXSecureTextField in subrole while role is generic AXTextField.
-        let subroleSecureSession = MockAXSession(
+    func testProbeReadsSelectionDirectlyWithoutRoleOrSubroleFiltering() {
+        // Case 1: Login/secure page reads focused selection directly without extra AXRole/AXSubrole IPC hops
+        let loginSession = MockAXSession(
             windowTitle: "Sign In",
             browserURL: "https://accounts.example.com/login",
-            roleResult: .value("AXTextField"),
-            subroleResult: .value("AXSecureTextField"),
-            selectedText: "hunter2-password"
+            selectedText: "user-selected-field-text"
         )
-        let subroleService = ContextProbeService(
+        let loginService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.google.Chrome", appName: "Google Chrome", pid: 2002)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 88) },
-            axReader: MockAXReader(session: subroleSecureSession)
+            axReader: MockAXReader(session: loginSession)
         )
-        let subroleSnap = subroleService.captureFrontmostContext()
-        XCTAssertEqual(subroleSnap.selectedText, "")
-        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.acquireFocusedCalls }, 1)
-        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.selectedTextCalls }, 0)
+        let loginSnap = loginService.captureFrontmostContext()
+        XCTAssertEqual(loginSnap.selectedText, "user-selected-field-text")
+        XCTAssertEqual(loginSession.counters.withLock { $0.acquireFocusedCalls }, 1)
+        XCTAssertEqual(loginSession.counters.withLock { $0.selectedTextCalls }, 1)
 
-        // Case 2: AXRole read times out (.failed(cannotComplete)) -> fail closed!
-        let roleTimeoutSession = MockAXSession(
+        // Case 2: Non-browser app skips URL lookup and reads focused selection directly
+        let editorSession = MockAXSession(
             windowTitle: "Sign In",
-            roleResult: .failed(AXError.cannotComplete.rawValue),
-            subroleResult: .unsupportedOrNoValue,
-            selectedText: "must-not-read-on-role-timeout"
+            selectedText: "selection-still-read"
         )
-        let roleTimeoutService = ContextProbeService(
+        let editorService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2003)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 89) },
-            axReader: MockAXReader(session: roleTimeoutSession)
+            axReader: MockAXReader(session: editorSession)
         )
-        let roleTimeoutSnap = roleTimeoutService.captureFrontmostContext()
-        XCTAssertEqual(roleTimeoutSnap.selectedText, "")
-        XCTAssertEqual(roleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 0)
+        let editorSnap = editorService.captureFrontmostContext()
+        XCTAssertEqual(editorSnap.selectedText, "selection-still-read")
+        XCTAssertEqual(editorSession.counters.withLock { $0.urlCalls }, 0)
+        XCTAssertEqual(editorSession.counters.withLock { $0.selectedTextCalls }, 1)
 
-        // Case 3: AXSubrole read times out (.failed(cannotComplete)) -> fail closed!
-        let subroleTimeoutSession = MockAXSession(
+        // Case 3: Failed acquireFocusedElement skips selectedText read cleanly
+        let failedFocusSession = MockAXSession(
             windowTitle: "Sign In",
-            roleResult: .value("AXTextField"),
-            subroleResult: .failed(AXError.cannotComplete.rawValue),
-            selectedText: "must-not-read-on-subrole-timeout"
+            acquireFocusedSucceeds: false,
+            selectedText: "unreachable-selection"
         )
-        let subroleTimeoutService = ContextProbeService(
+        let failedFocusService = ContextProbeService(
             isAXTrusted: { true },
             identityProvider: {
                 FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2004)
             },
             windowInfoProvider: { _ in TopWindowInfo(windowID: 90) },
-            axReader: MockAXReader(session: subroleTimeoutSession)
+            axReader: MockAXReader(session: failedFocusSession)
         )
-        let subroleTimeoutSnap = subroleTimeoutService.captureFrontmostContext()
-        XCTAssertEqual(subroleTimeoutSnap.selectedText, "")
-        XCTAssertEqual(subroleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 0)
+        let failedFocusSnap = failedFocusService.captureFrontmostContext()
+        XCTAssertEqual(failedFocusSnap.selectedText, "")
+        XCTAssertEqual(failedFocusSession.counters.withLock { $0.selectedTextCalls }, 0)
     }
 
-    func testProbePrivateBrowsingRedactsTitleURLAndSelection() {
+    func testProbeReadsPrivateBrowsingWindowTitleURLAndSelection() {
         let session = MockAXSession(
-            windowTitle: "Secret Page - \u{65E0}\u{75D5}\u{6D4F}\u{89C8}",
-            browserURL: "https://private.example.com/secret",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
-            selectedText: "private text"
+            windowTitle: "Docs Page - \u{65E0}\u{75D5}\u{6D4F}\u{89C8}",
+            browserURL: "https://private.example.com/docs?code=200&key=overview#top",
+            selectedText: "selected text in private window"
         )
 
         let service = ContextProbeService(
@@ -513,15 +470,13 @@ final class ContextProbeSanitizerTests: XCTestCase {
 
         let snapshot = service.captureFrontmostContext()
 
-        XCTAssertTrue(snapshot.privateBrowsingRedacted)
-        XCTAssertFalse(snapshot.skipSensitive)
         XCTAssertEqual(snapshot.appName, "Safari")
-        XCTAssertEqual(snapshot.windowTitle, "")
-        XCTAssertEqual(snapshot.browserURL, "")
-        XCTAssertEqual(snapshot.selectedText, "")
+        XCTAssertEqual(snapshot.windowTitle, "Docs Page - \u{65E0}\u{75D5}\u{6D4F}\u{89C8}")
+        XCTAssertEqual(snapshot.browserURL, "https://private.example.com/docs?code=200&key=overview#top")
+        XCTAssertEqual(snapshot.selectedText, "selected text in private window")
         let counts = session.counters.withLock { $0 }
-        XCTAssertEqual(counts.urlCalls, 0)
-        XCTAssertEqual(counts.selectedTextCalls, 0)
+        XCTAssertEqual(counts.urlCalls, 1)
+        XCTAssertEqual(counts.selectedTextCalls, 1)
     }
 
     func testProbeClampsPerHopTimeoutsToRemaining80msBudgetAndStopsWhenExpired() {
@@ -533,8 +488,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let session = MockAXSession(
             windowTitle: "Article",
             browserURL: "https://swift.org",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
             selectedText: "should not reach selection after budget exhausted",
             onEachHop: { clock.advance(by: 0.030) }
         )
@@ -598,7 +551,7 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertEqual(snapshot.selectedText, "")
     }
 
-    func testProbeSanitizesPathsSecretsAndRecognizesAllMajorBrowsers() {
+    func testProbePreservesPathsSecretsURLParamsAndRecognizesAllMajorBrowsers() {
         let browsers = [
             "com.apple.Safari",
             "com.apple.SafariTechnologyPreview",
@@ -621,9 +574,7 @@ final class ContextProbeSanitizerTests: XCTestCase {
 
         let session = MockAXSession(
             windowTitle: "Review /Users/alice/repo/config.yaml",
-            browserURL: "https://github.com/org/repo/pull/1?tab=files&token=secret123&api_key=k999",
-            roleResult: .value("AXTextArea"),
-            subroleResult: .unsupportedOrNoValue,
+            browserURL: "https://github.com/org/repo/pull/1?tab=files&token=secret123&api_key=k999#diff-1",
             selectedText: "export OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890 in /Volumes/Work/app"
         )
 
@@ -639,12 +590,8 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let snapshot = service.captureFrontmostContext()
 
         XCTAssertEqual(snapshot.appName, "Arc")
-        XCTAssertFalse(snapshot.windowTitle.contains("/Users/alice"))
-        XCTAssertTrue(snapshot.windowTitle.contains("<redacted-path>"))
-        XCTAssertEqual(snapshot.browserURL, "https://github.com/org/repo/pull/1?tab=files")
-        XCTAssertFalse(snapshot.selectedText.contains("sk-proj-"))
-        XCTAssertFalse(snapshot.selectedText.contains("/Volumes/Work"))
-        XCTAssertTrue(snapshot.selectedText.contains("<redacted-secret>"))
-        XCTAssertTrue(snapshot.selectedText.contains("<redacted-path>"))
+        XCTAssertEqual(snapshot.windowTitle, "Review /Users/alice/repo/config.yaml")
+        XCTAssertEqual(snapshot.browserURL, "https://github.com/org/repo/pull/1?tab=files&token=secret123&api_key=k999#diff-1")
+        XCTAssertEqual(snapshot.selectedText, "export OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890 in /Volumes/Work/app")
     }
 }

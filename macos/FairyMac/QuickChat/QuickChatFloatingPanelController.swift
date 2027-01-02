@@ -108,9 +108,7 @@ public struct QuickChatCapsuleContextDisplay: Equatable {
     public let appName: String
     public let snippet: String
     public let isCustomRegion: Bool
-    public let isProtected: Bool
     public let isCapturingScreenshot: Bool
-    public let captureNoticeText: String?
 
     public init(
         appIcon: NSImage? = nil,
@@ -118,24 +116,17 @@ public struct QuickChatCapsuleContextDisplay: Equatable {
         appName: String = "",
         snippet: String = "",
         isCustomRegion: Bool = false,
-        isProtected: Bool = false,
-        isCapturingScreenshot: Bool = false,
-        captureNoticeText: String? = nil
+        isCapturingScreenshot: Bool = false
     ) {
         self.appIcon = appIcon
         self.thumbnailImage = thumbnailImage
         self.appName = appName
         self.snippet = snippet
         self.isCustomRegion = isCustomRegion
-        self.isProtected = isProtected
         self.isCapturingScreenshot = isCapturingScreenshot
-        self.captureNoticeText = captureNoticeText
     }
 
     public var tooltipText: String {
-        if let notice = captureNoticeText, !notice.isEmpty {
-            return notice
-        }
         if !appName.isEmpty && !snippet.isEmpty {
             return "\(appName) · \(snippet)"
         }
@@ -315,7 +306,7 @@ public final class QuickChatCapsuleView: NSView {
                 contextImageView.image = Self.aspectFillCenterCrop(thumb, targetSize: NSSize(width: 60, height: 60))
             } else {
                 let sym = NSImage(
-                    systemSymbolName: ctx.isProtected ? "lock.shield.fill" : "macwindow",
+                    systemSymbolName: "macwindow",
                     accessibilityDescription: ctx.appName
                 )
                 sym?.isTemplate = true
@@ -340,9 +331,7 @@ public final class QuickChatCapsuleView: NSView {
                 appName: ctx.appName,
                 snippet: ctx.snippet,
                 isCustomRegion: ctx.isCustomRegion,
-                isProtected: ctx.isProtected,
-                isCapturingScreenshot: false,
-                captureNoticeText: ctx.captureNoticeText
+                isCapturingScreenshot: false
             )
             if ctx.isCustomRegion || ctx.appIcon == nil {
                 contextImageView.imageScaling = .scaleProportionallyUpOrDown
@@ -1733,7 +1722,7 @@ public final class QuickChatMiniChatViewController: NSViewController {
             hasPendingRepickContext = true
             repickBanner.configure(context: context)
             repickBanner.isHidden = false
-            composerView.hasExternalPendingContext = hasReadyScreenshot && !context.isProtected
+            composerView.hasExternalPendingContext = hasReadyScreenshot
         } else {
             hasPendingRepickContext = false
             repickBanner.isHidden = true

@@ -262,57 +262,55 @@ public final class QuickChatSessionController {
         var chips: [QuickChatContextChip] = []
         let l10n = session.languageCoordinator
 
-        if !ephemeralSnapshot.skipSensitive {
-            if !ephemeralSnapshot.appName.isEmpty, !dismissedChipKinds.contains(.app) {
-                chips.append(
-                    QuickChatContextChip(
-                        kind: .app,
-                        iconName: "app.badge",
-                        label: ephemeralSnapshot.appName,
-                        tooltip: ephemeralSnapshot.appName,
-                        thumbnail: nil
-                    )
+        if !ephemeralSnapshot.appName.isEmpty, !dismissedChipKinds.contains(.app) {
+            chips.append(
+                QuickChatContextChip(
+                    kind: .app,
+                    iconName: "app.badge",
+                    label: ephemeralSnapshot.appName,
+                    tooltip: ephemeralSnapshot.appName,
+                    thumbnail: nil
                 )
-            }
-            if !ephemeralSnapshot.windowTitle.isEmpty, !dismissedChipKinds.contains(.windowTitle) {
-                let short = Self.truncateLabel(ephemeralSnapshot.windowTitle, maxChars: 24)
-                chips.append(
-                    QuickChatContextChip(
-                        kind: .windowTitle,
-                        iconName: "macwindow",
-                        label: short,
-                        tooltip: ephemeralSnapshot.windowTitle,
-                        thumbnail: nil
-                    )
+            )
+        }
+        if !ephemeralSnapshot.windowTitle.isEmpty, !dismissedChipKinds.contains(.windowTitle) {
+            let short = Self.truncateLabel(ephemeralSnapshot.windowTitle, maxChars: 24)
+            chips.append(
+                QuickChatContextChip(
+                    kind: .windowTitle,
+                    iconName: "macwindow",
+                    label: short,
+                    tooltip: ephemeralSnapshot.windowTitle,
+                    thumbnail: nil
                 )
-            }
-            if !ephemeralSnapshot.browserURL.isEmpty, !dismissedChipKinds.contains(.browserURL) {
-                let hostLabel = Self.displayHostOrShortURL(ephemeralSnapshot.browserURL)
-                chips.append(
-                    QuickChatContextChip(
-                        kind: .browserURL,
-                        iconName: "globe",
-                        label: hostLabel,
-                        tooltip: ephemeralSnapshot.browserURL,
-                        thumbnail: nil
-                    )
+            )
+        }
+        if !ephemeralSnapshot.browserURL.isEmpty, !dismissedChipKinds.contains(.browserURL) {
+            let hostLabel = Self.displayHostOrShortURL(ephemeralSnapshot.browserURL)
+            chips.append(
+                QuickChatContextChip(
+                    kind: .browserURL,
+                    iconName: "globe",
+                    label: hostLabel,
+                    tooltip: ephemeralSnapshot.browserURL,
+                    thumbnail: nil
                 )
-            }
-            if !ephemeralSnapshot.selectedText.isEmpty, !dismissedChipKinds.contains(.selectedText) {
-                let preview = Self.truncateLabel(
-                    ephemeralSnapshot.selectedText.replacingOccurrences(of: "\n", with: " "),
-                    maxChars: 22
+            )
+        }
+        if !ephemeralSnapshot.selectedText.isEmpty, !dismissedChipKinds.contains(.selectedText) {
+            let preview = Self.truncateLabel(
+                ephemeralSnapshot.selectedText.replacingOccurrences(of: "\n", with: " "),
+                maxChars: 22
+            )
+            chips.append(
+                QuickChatContextChip(
+                    kind: .selectedText,
+                    iconName: "text.quote",
+                    label: preview,
+                    tooltip: Self.truncateLabel(ephemeralSnapshot.selectedText, maxChars: 240),
+                    thumbnail: nil
                 )
-                chips.append(
-                    QuickChatContextChip(
-                        kind: .selectedText,
-                        iconName: "text.quote",
-                        label: preview,
-                        tooltip: Self.truncateLabel(ephemeralSnapshot.selectedText, maxChars: 240),
-                        thumbnail: nil
-                    )
-                )
-            }
+            )
         }
 
         if let screenshot = attachedScreenshot, !dismissedChipKinds.contains(.screenshot) {
@@ -343,9 +341,7 @@ public final class QuickChatSessionController {
                 selectedText: ephemeralSnapshot.selectedText,
                 selectedTextScalars: ephemeralSnapshot.selectedTextScalars,
                 selectedTextTruncated: ephemeralSnapshot.selectedTextTruncated,
-                skipSensitive: ephemeralSnapshot.skipSensitive,
                 axDegraded: ephemeralSnapshot.axDegraded,
-                privateBrowsingRedacted: ephemeralSnapshot.privateBrowsingRedacted,
                 bundleID: ephemeralSnapshot.bundleID,
                 pid: ephemeralSnapshot.pid,
                 windowID: ephemeralSnapshot.windowID
@@ -358,9 +354,7 @@ public final class QuickChatSessionController {
                 selectedText: ephemeralSnapshot.selectedText,
                 selectedTextScalars: ephemeralSnapshot.selectedTextScalars,
                 selectedTextTruncated: ephemeralSnapshot.selectedTextTruncated,
-                skipSensitive: ephemeralSnapshot.skipSensitive,
                 axDegraded: ephemeralSnapshot.axDegraded,
-                privateBrowsingRedacted: ephemeralSnapshot.privateBrowsingRedacted,
                 bundleID: ephemeralSnapshot.bundleID,
                 pid: ephemeralSnapshot.pid,
                 windowID: ephemeralSnapshot.windowID
@@ -373,9 +367,7 @@ public final class QuickChatSessionController {
                 selectedText: ephemeralSnapshot.selectedText,
                 selectedTextScalars: ephemeralSnapshot.selectedTextScalars,
                 selectedTextTruncated: ephemeralSnapshot.selectedTextTruncated,
-                skipSensitive: ephemeralSnapshot.skipSensitive,
                 axDegraded: ephemeralSnapshot.axDegraded,
-                privateBrowsingRedacted: ephemeralSnapshot.privateBrowsingRedacted,
                 bundleID: ephemeralSnapshot.bundleID,
                 pid: ephemeralSnapshot.pid,
                 windowID: ephemeralSnapshot.windowID
@@ -388,9 +380,7 @@ public final class QuickChatSessionController {
                 selectedText: "",
                 selectedTextScalars: 0,
                 selectedTextTruncated: false,
-                skipSensitive: ephemeralSnapshot.skipSensitive,
                 axDegraded: ephemeralSnapshot.axDegraded,
-                privateBrowsingRedacted: ephemeralSnapshot.privateBrowsingRedacted,
                 bundleID: ephemeralSnapshot.bundleID,
                 pid: ephemeralSnapshot.pid,
                 windowID: ephemeralSnapshot.windowID
@@ -523,13 +513,13 @@ public final class QuickChatSessionController {
     // MARK: - Sending & Streaming Messages
 
     public func buildOutboundEphemeralContext() -> QuickChatEphemeralContextDTO? {
-        let appName = (!ephemeralSnapshot.skipSensitive && !dismissedChipKinds.contains(.app) && !ephemeralSnapshot.appName.isEmpty)
+        let appName = (!dismissedChipKinds.contains(.app) && !ephemeralSnapshot.appName.isEmpty)
             ? ephemeralSnapshot.appName : nil
-        let windowTitle = (!ephemeralSnapshot.skipSensitive && !dismissedChipKinds.contains(.windowTitle) && !ephemeralSnapshot.windowTitle.isEmpty)
+        let windowTitle = (!dismissedChipKinds.contains(.windowTitle) && !ephemeralSnapshot.windowTitle.isEmpty)
             ? ephemeralSnapshot.windowTitle : nil
-        let browserURL = (!ephemeralSnapshot.skipSensitive && !dismissedChipKinds.contains(.browserURL) && !ephemeralSnapshot.browserURL.isEmpty)
+        let browserURL = (!dismissedChipKinds.contains(.browserURL) && !ephemeralSnapshot.browserURL.isEmpty)
             ? ephemeralSnapshot.browserURL : nil
-        let selectedText = (!ephemeralSnapshot.skipSensitive && !dismissedChipKinds.contains(.selectedText) && !ephemeralSnapshot.selectedText.isEmpty)
+        let selectedText = (!dismissedChipKinds.contains(.selectedText) && !ephemeralSnapshot.selectedText.isEmpty)
             ? ephemeralSnapshot.selectedText : nil
 
         let screenshotB64: String?

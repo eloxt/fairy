@@ -52,33 +52,11 @@ public struct FrontmostApplicationInfo: Sendable, Equatable {
     }
 }
 
-/// Result of a single Accessibility string attribute read, distinguishing unsupported/empty
-/// values from Mach IPC failures or timeouts so password-field detection fails closed.
+/// Result of a single Accessibility string attribute read.
 public enum AXStringReadResult: Sendable, Equatable {
     case value(String)
     case unsupportedOrNoValue
     case failed(Int32)
-}
-
-/// Focused Accessibility element role metadata inspected BEFORE reading any selection.
-public struct FocusedAXElementRoles: Sendable, Equatable {
-    public let role: String?
-    public let subrole: String?
-
-    public init(role: String?, subrole: String?) {
-        self.role = role
-        self.subrole = subrole
-    }
-
-    /// True when the focused control is a password / secure text input field (case-insensitive).
-    public var isSecureTextField: Bool {
-        let r = (role ?? "").lowercased()
-        let s = (subrole ?? "").lowercased()
-        return r.contains("axsecuretextfield")
-            || r.contains("axpasswordfield")
-            || s.contains("axsecuretextfield")
-            || s.contains("axpasswordfield")
-    }
 }
 
 /// Per-probe Accessibility session reusing a single application, focused window, and
@@ -90,11 +68,8 @@ public protocol AXProbeSession: AnyObject {
         deadline: TimeInterval,
         now: @Sendable () -> TimeInterval
     ) -> String?
-    /// Atomically captures the focused `AXUIElement` handle once for subsequent role,
-    /// subrole, and selection reads on that exact same element.
+    /// Atomically captures the focused `AXUIElement` handle once for subsequent selection reads.
     func acquireFocusedElement(timeout: Float) -> Bool
-    func readFocusedRole(timeout: Float) -> AXStringReadResult
-    func readFocusedSubrole(timeout: Float) -> AXStringReadResult
     func readFocusedSelectedText(timeout: Float) -> String?
 }
 
@@ -183,18 +158,6 @@ private final class LiveAXProbeSession: AXProbeSession {
         }
         focusedElement = element
         return true
-    }
-
-    func readFocusedRole(timeout: Float) -> AXStringReadResult {
-        guard let focusedElement else { return .failed(AXError.invalidUIElement.rawValue) }
-        AXUIElementSetMessagingTimeout(focusedElement, timeout)
-        return copyStringAttribute(focusedElement, attribute: kAXRoleAttribute)
-    }
-
-    func readFocusedSubrole(timeout: Float) -> AXStringReadResult {
-        guard let focusedElement else { return .failed(AXError.invalidUIElement.rawValue) }
-        AXUIElementSetMessagingTimeout(focusedElement, timeout)
-        return copyStringAttribute(focusedElement, attribute: kAXSubroleAttribute)
     }
 
     func readFocusedSelectedText(timeout: Float) -> String? {
@@ -380,11 +343,7 @@ private final class LiveAXProbeSession: AXProbeSession {
 /// Privacy & TCC guarantees:
 /// - Never invokes prompt-triggering Accessibility APIs; only calls zero-side-effect
 ///   `AXIsProcessTrusted()`.
-/// - Checks `ForbiddenTargets` on `NSWorkspace` identity BEFORE calling
-///   `CGWindowListCopyWindowInfo` or any AX API.
 /// - Silently degrades to an L0 app chip when Accessibility is not granted.
-/// - Atomically captures the focused `AXUIElement` once and fails closed whenever role
-///   or subrole reads error/timeout or indicate a secure password field.
 /// - Clamps every AX IPC hop against the remaining 80ms budget and runs blocking IPC on
 ///   a dedicated `DispatchQueue` with a lock-guarded single-shot continuation timer so
 ///   asynchronous callers return strictly within budget even if target IPC hangs.
@@ -475,16 +434,11 @@ public final class ContextProbeService: Sendable {
         guard let identity = identityProvider() else {
             return .empty
         }
-        // Check ForbiddenTargets BEFORE any CGWindowListCopyWindowInfo or AX IPC call.
-        if ForbiddenTargets.isForbiddenApp(bundleID: identity.bundleID, appName: identity.appName) {
-            return EphemeralContextSnapshot(skipSensitive: true)
-        }
         return completeProbe(for: identity, deadline: deadline)
     }
 
     /// Asynchronously probes the foreground application with a true hard deadline (`<= 80ms`):
-    /// 1. Samples `NSWorkspace` identity on `@MainActor` and enforces `ForbiddenTargets`
-    ///    immediately before touching `CGWindowListCopyWindowInfo` or AX IPC.
+    /// 1. Samples `NSWorkspace` identity on `@MainActor`.
     /// 2. Dispatches blocking window/AX IPC onto a dedicated `DispatchQueue` outside the
     ///    Swift cooperative thread pool.
     /// 3. Races completion against an `OSAllocatedUnfairLock`-guarded single-shot
@@ -503,11 +457,6 @@ public final class ContextProbeService: Sendable {
 
         guard let identity else {
             return .empty
-        }
-
-        // Reject forbidden apps immediately before touching CGWindowListCopyWindowInfo or AX.
-        if ForbiddenTargets.isForbiddenApp(bundleID: identity.bundleID, appName: identity.appName) {
-            return EphemeralContextSnapshot(skipSensitive: true)
         }
 
         let fallbackSnapshot = makeDegradedL0Snapshot(identity: identity, windowID: 0)
@@ -575,33 +524,6 @@ public final class ContextProbeService: Sendable {
             windowTitle = topWindow.fallbackWindowTitle
         }
 
-        // Password-vault title gate: drop all fields including app chip.
-        if ForbiddenTargets.isSensitiveVaultTitle(windowTitle)
-            || ForbiddenTargets.isSensitiveVaultTitle(topWindow.fallbackWindowTitle)
-        {
-            return EphemeralContextSnapshot(skipSensitive: true)
-        }
-
-        // Private/incognito browsing gate: keep app chip only, never read URL or selection.
-        if ForbiddenTargets.isPrivateBrowsingTitle(windowTitle)
-            || ForbiddenTargets.isPrivateBrowsingTitle(topWindow.fallbackWindowTitle)
-        {
-            return ContextSanitizer.sanitize(
-                snapshot: EphemeralContextSnapshot(
-                    appName: identity.appName,
-                    windowTitle: "",
-                    browserURL: "",
-                    selectedText: "",
-                    skipSensitive: false,
-                    axDegraded: false,
-                    privateBrowsingRedacted: true,
-                    bundleID: identity.bundleID,
-                    pid: identity.pid,
-                    windowID: topWindow.windowID
-                )
-            )
-        }
-
         // L2: Browser URL (11+ major browsers) with per-hop budget clamping.
         var browserURL = ""
         if Self.isBrowserBundleID(identity.bundleID),
@@ -614,12 +536,13 @@ public final class ContextProbeService: Sendable {
             ) ?? ""
         }
 
-        // L3: Atomic focused UI element selection with fail-closed secure-field check.
+        // L3: Atomic focused UI element selection.
         var selectedText = ""
         if let acquireTimeout = clampedHopTimeout(until: deadline),
-           session.acquireFocusedElement(timeout: acquireTimeout)
+           session.acquireFocusedElement(timeout: acquireTimeout),
+           let selectionTimeout = clampedHopTimeout(until: deadline)
         {
-            selectedText = readSafeSelectedText(from: session, deadline: deadline)
+            selectedText = session.readFocusedSelectedText(timeout: selectionTimeout) ?? ""
         }
 
         let rawSnapshot = EphemeralContextSnapshot(
@@ -627,58 +550,12 @@ public final class ContextProbeService: Sendable {
             windowTitle: windowTitle,
             browserURL: browserURL,
             selectedText: selectedText,
-            skipSensitive: false,
             axDegraded: false,
-            privateBrowsingRedacted: false,
             bundleID: identity.bundleID,
             pid: identity.pid,
             windowID: topWindow.windowID
         )
         return ContextSanitizer.sanitize(snapshot: rawSnapshot)
-    }
-
-    /// Reads `AXSelectedText` from the already-acquired focused element handle ONLY when:
-    /// 1. `AXRole` succeeds with a non-empty value (fail-closed on timeout, IPC error, or empty).
-    /// 2. `AXSubrole` succeeds or explicitly returns `.unsupportedOrNoValue` (fail-closed on error/timeout).
-    /// 3. Neither `role` nor `subrole` matches `AXSecureTextField` / `AXPasswordField`.
-    private func readSafeSelectedText(
-        from session: any AXProbeSession,
-        deadline: TimeInterval
-    ) -> String {
-        guard let roleTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        guard case let .value(role) = session.readFocusedRole(timeout: roleTimeout) else {
-            return ""
-        }
-        let trimmedRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRole.isEmpty else {
-            return ""
-        }
-
-        guard let subroleTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        let subrole: String?
-        switch session.readFocusedSubrole(timeout: subroleTimeout) {
-        case let .value(value):
-            subrole = value
-        case .unsupportedOrNoValue:
-            subrole = nil
-        case .failed:
-            // Fail closed on IPC error or timeout rather than risking a password read.
-            return ""
-        }
-
-        let roles = FocusedAXElementRoles(role: trimmedRole, subrole: subrole)
-        guard !roles.isSecureTextField else {
-            return ""
-        }
-
-        guard let selectionTimeout = clampedHopTimeout(until: deadline) else {
-            return ""
-        }
-        return session.readFocusedSelectedText(timeout: selectionTimeout) ?? ""
     }
 
     private func remainingTime(until deadline: TimeInterval) -> TimeInterval {
@@ -701,9 +578,7 @@ public final class ContextProbeService: Sendable {
                 windowTitle: "",
                 browserURL: "",
                 selectedText: "",
-                skipSensitive: false,
                 axDegraded: true,
-                privateBrowsingRedacted: false,
                 bundleID: identity.bundleID,
                 pid: identity.pid,
                 windowID: windowID

@@ -101,6 +101,11 @@ public final class QuickChatFlyBackAnimator {
     private var flightPanel: NSPanel?
     private var completionTimerTask: Task<Void, Never>?
 
+    public var activeFlightWindowID: CGWindowID? {
+        guard let panel = flightPanel, panel.isVisible, panel.windowNumber > 0 else { return nil }
+        return CGWindowID(panel.windowNumber)
+    }
+
     public init() {}
 
     deinit {

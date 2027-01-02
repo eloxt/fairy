@@ -60,8 +60,6 @@ final class QuickChatPanelTests: XCTestCase {
     private final class MockAXSession: AXProbeSession {
         var windowTitle: String?
         var browserURL: String?
-        var role: AXStringReadResult = .value("AXTextArea")
-        var subrole: AXStringReadResult = .unsupportedOrNoValue
         var selectedText: String?
 
         func readFocusedWindowTitle(timeout: Float) -> String? { windowTitle }
@@ -69,8 +67,6 @@ final class QuickChatPanelTests: XCTestCase {
             browserURL
         }
         func acquireFocusedElement(timeout: Float) -> Bool { true }
-        func readFocusedRole(timeout: Float) -> AXStringReadResult { role }
-        func readFocusedSubrole(timeout: Float) -> AXStringReadResult { subrole }
         func readFocusedSelectedText(timeout: Float) -> String? { selectedText }
     }
 

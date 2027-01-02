@@ -15,8 +15,6 @@ import (
 
 const (
 	hiddenEphemeralScreenPrompt = "Please inspect the attached screen capture and help with what is shown."
-	redactedPathToken           = "<redacted-path>"
-	redactedSecretToken         = "<redacted-secret>"
 )
 
 // EphemeralContext is the validated, sanitized, memory-only QuickChat context for a single LLM turn.
@@ -44,31 +42,11 @@ func (e *EphemeralContext) HasTextContext() bool {
 }
 
 var (
-	reFileURL             = regexp.MustCompile(`(?i)file://[^\s"'<>|]+`)
-	reHostPathUnixHome    = regexp.MustCompile(`(?i)/(?:Users|home|Volumes)/[^\s"'<>|]+`)
-	reHostPathUnixVarTmp  = regexp.MustCompile(`(?i)/(?:private/)?(?:var/folders|tmp)/[^\s"'<>|]+`)
-	reHostPathWindowsUser = regexp.MustCompile(`(?i)[A-Za-z]:\\Users\\[^\s"'<>|]+`)
-	reHostPathWindowsSys  = regexp.MustCompile(`(?i)[A-Za-z]:\\(?:Program Files(?: \(x86\))?|Windows|AppData|Temp)\\[^\s"'<>|]+`)
-
-	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
-	reSKKey         = regexp.MustCompile(`\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}`)
-	reBearerToken   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}`)
-	reGitHubToken   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
-	reAWSAccessKey  = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	reSlackToken    = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{16,}\b`)
-	reJWTToken      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	reInlineSecret  = regexp.MustCompile(`(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|private[_-]?key|token|password|passwd|pwd)\s*[:=]\s*)(?:["'][^"'\r\n]{6,}["']|[^\s"'&;,]{6,})`)
-
 	reEphemeralTagBreakout = regexp.MustCompile(`(?i)<\s*(/?)\s*(ephemeral_context|retrieved_context)\b`)
 )
 
-var sensitiveQueryTokens = []string{
-	"token", "code", "key", "secret", "session", "sig", "auth",
-	"password", "passwd", "jwt", "cookie", "credential", "apikey",
-}
-
 // ValidateAndSanitizeEphemeralContext validates sizes, MIME types, base64 screenshot payload,
-// and applies defense-in-depth host path & sensitive URL redaction.
+// control characters, and URL schemes while preserving user-picked paths, URL parameters, and text verbatim.
 func ValidateAndSanitizeEphemeralContext(dto *protocol.EphemeralContextDTO) (*EphemeralContext, error) {
 	if dto == nil {
 		return nil, nil
@@ -122,7 +100,6 @@ func sanitizeEphemeralLine(raw string, maxRunes int) string {
 	if s == "" {
 		return ""
 	}
-	s = redactInlineSecrets(redactHostPaths(s))
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
 			return ' '
@@ -134,33 +111,20 @@ func sanitizeEphemeralLine(raw string, maxRunes int) string {
 	}, s)
 	s = strings.Join(strings.Fields(s), " ")
 	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
-		s = truncateRunes(s, maxRunes)
+		s = capEphemeralRunes(s, maxRunes)
 	}
 	return s
 }
 
-func redactHostPaths(s string) string {
-	s = reFileURL.ReplaceAllString(s, redactedPathToken)
-	s = reHostPathUnixHome.ReplaceAllString(s, redactedPathToken)
-	s = reHostPathUnixVarTmp.ReplaceAllString(s, redactedPathToken)
-	s = reHostPathWindowsUser.ReplaceAllString(s, redactedPathToken)
-	s = reHostPathWindowsSys.ReplaceAllString(s, redactedPathToken)
-	return s
-}
-
-func redactInlineSecrets(s string) string {
-	if s == "" {
+func capEphemeralRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
 		return ""
 	}
-	s = rePEMPrivateKey.ReplaceAllString(s, redactedSecretToken)
-	s = reSKKey.ReplaceAllString(s, redactedSecretToken)
-	s = reBearerToken.ReplaceAllString(s, redactedSecretToken)
-	s = reGitHubToken.ReplaceAllString(s, redactedSecretToken)
-	s = reAWSAccessKey.ReplaceAllString(s, redactedSecretToken)
-	s = reSlackToken.ReplaceAllString(s, redactedSecretToken)
-	s = reJWTToken.ReplaceAllString(s, redactedSecretToken)
-	s = reInlineSecret.ReplaceAllString(s, "${1}"+redactedSecretToken)
-	return s
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 func escapeEphemeralPromptTags(s string) string {
@@ -171,12 +135,18 @@ func escapeEphemeralPromptTags(s string) string {
 }
 
 func sanitizeEphemeralURL(raw string, maxRunes int) string {
-	s := strings.TrimSpace(raw)
+	s := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
 		return ""
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
@@ -184,24 +154,9 @@ func sanitizeEphemeralURL(raw string, maxRunes int) string {
 		return ""
 	}
 	u.Scheme = scheme
-	u.User = nil
-	u.Fragment = ""
-	if u.RawQuery != "" {
-		q := u.Query()
-		for k := range q {
-			low := strings.ToLower(k)
-			for _, tok := range sensitiveQueryTokens {
-				if strings.Contains(low, tok) {
-					q.Del(k)
-					break
-				}
-			}
-		}
-		u.RawQuery = q.Encode()
-	}
-	out := redactInlineSecrets(redactHostPaths(u.String()))
+	out := u.String()
 	if maxRunes > 0 && utf8.RuneCountInString(out) > maxRunes {
-		out = truncateRunes(out, maxRunes)
+		out = capEphemeralRunes(out, maxRunes)
 	}
 	return out
 }
@@ -211,19 +166,20 @@ func sanitizeEphemeralSelectedText(raw string, maxRunes int) string {
 	if s == "" {
 		return ""
 	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return r
 		}
 		if r == '\r' {
-			return -1
+			return '\n'
 		}
 		if unicode.IsControl(r) {
 			return -1
 		}
 		return r
 	}, s)
-	s = redactInlineSecrets(redactHostPaths(strings.TrimSpace(s)))
+	s = strings.TrimSpace(s)
 	if maxRunes <= 0 {
 		return s
 	}

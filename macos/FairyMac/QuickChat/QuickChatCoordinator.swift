@@ -42,7 +42,6 @@ public struct QuickChatPickedSelection: Equatable {
     public let cgRect: CGRect
     public let displayID: CGDirectDisplayID
     public let isCustomRegion: Bool
-    public let isProtected: Bool
     public let snapshot: EphemeralContextSnapshot
     public let appIcon: NSImage?
     public let snippet: String
@@ -52,7 +51,6 @@ public struct QuickChatPickedSelection: Equatable {
         cgRect: CGRect,
         displayID: CGDirectDisplayID,
         isCustomRegion: Bool,
-        isProtected: Bool,
         snapshot: EphemeralContextSnapshot,
         appIcon: NSImage?,
         snippet: String
@@ -61,7 +59,6 @@ public struct QuickChatPickedSelection: Equatable {
         self.cgRect = cgRect
         self.displayID = displayID
         self.isCustomRegion = isCustomRegion
-        self.isProtected = isProtected
         self.snapshot = snapshot
         self.appIcon = appIcon
         self.snippet = snippet
@@ -72,7 +69,6 @@ public struct QuickChatPickedSelection: Equatable {
             && lhs.cgRect == rhs.cgRect
             && lhs.displayID == rhs.displayID
             && lhs.isCustomRegion == rhs.isCustomRegion
-            && lhs.isProtected == rhs.isProtected
             && lhs.snapshot == rhs.snapshot
             && lhs.snippet == rhs.snippet
     }
@@ -83,12 +79,12 @@ public struct QuickChatPickedSelection: Equatable {
 /// Orchestrates QuickChat V2.0's four-stage interactive flow:
 /// - **Stage 1 (`QuickChatPickerOverlayController` + `QuickChatElementProbeEngine`)**:
 ///   Multi-screen cursor picker with `28×28pt` static 3D Bot sprite, pure-neutral highlight + Liquid Glass chip,
-///   click element pick, `>= 5pt` drag marquee with `ForbiddenTargets` overlap circuit breaker,
+///   click element pick, `>= 5pt` drag marquee with primary window attribution,
 ///   and pure keyboard direct-type escape hatch.
 /// - **Stage 2 (`QuickChatFloatingPanelController.capsule`)**:
 ///   Smart screen-clamped native Liquid Glass single-line input capsule with background async cropped
-///   `ScreenCaptureService.CaptureMode.rect(...)` (0ms typing latency, excluding all Fairy overlays,
-///   governed strictly by macOS TCC + `ForbiddenTargets` — never blocked by AI-tool `allowScreenCapture`
+///   `ScreenCaptureService.CaptureMode.rect(...)` (0ms typing latency, excluding QuickChat overlays,
+///   governed strictly by macOS TCC — never blocked by AI-tool `allowScreenCapture`
 ///   or legacy `quickChatAutoContext`), `150ms` blur grace + `holdOpen`, outside-click dismiss → Stage 4.
 /// - **Stage 3 (`QuickChatFloatingPanelController.miniChat`)**:
 ///   Smooth morph to persistent resizable `420×540pt` floating AppKit mini chat (`MessageScrollController` +
@@ -286,11 +282,20 @@ public final class QuickChatCoordinator {
         removeStage2DismissMonitors()
         stage = .picking(.hovering)
 
+        var extraExcluded: Set<CGWindowID> = []
+        if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
+            extraExcluded.insert(CGWindowID(floatingPanelController.panel.windowNumber))
+        }
+        if let flightID = flyBackAnimator.activeFlightWindowID {
+            extraExcluded.insert(flightID)
+        }
+
         pickerController.beginPicking(
             bot: resolvedBot,
             axGranted: isAXTrustedProvider(),
             screenRecordingGranted: isScreenRecordingGrantedProvider(),
-            initialPointerLocation: initialPointerLocation
+            initialPointerLocation: initialPointerLocation,
+            extraExcludedWindowIDs: extraExcluded
         )
     }
 
@@ -327,12 +332,9 @@ public final class QuickChatCoordinator {
                 cgRect: result.cgFrame,
                 displayID: result.displayID,
                 isCustomRegion: false,
-                isProtected: result.isProtected,
                 snapshot: snapshot,
                 appIcon: icon,
-                snippet: result.isProtected
-                    ? session.languageCoordinator.localized("quickchat.v2.picker.protected_target")
-                    : result.snippet
+                snippet: result.snippet
             )
             completeSelection(selection, initialText: "")
 
@@ -345,14 +347,11 @@ public final class QuickChatCoordinator {
                 QuickChatPickerOverlayController.appIcon(forPID: $0.ownerPID, bundleID: $0.bundleID)
             }
             let rawSnapshot: EphemeralContextSnapshot
-            if validation.isProtected {
-                rawSnapshot = EphemeralContextSnapshot(skipSensitive: true, axDegraded: !isAXTrustedProvider())
-            } else if let win = primaryWin {
+            if let win = primaryWin {
                 rawSnapshot = ContextSanitizer.sanitize(
                     snapshot: EphemeralContextSnapshot(
                         appName: win.appName,
                         windowTitle: win.windowTitle,
-                        skipSensitive: false,
                         axDegraded: !isAXTrustedProvider(),
                         bundleID: win.bundleID,
                         pid: win.ownerPID,
@@ -369,12 +368,9 @@ public final class QuickChatCoordinator {
                 cgRect: cgRect,
                 displayID: displayID,
                 isCustomRegion: true,
-                isProtected: validation.isProtected,
                 snapshot: rawSnapshot,
                 appIcon: icon,
-                snippet: validation.isProtected
-                    ? session.languageCoordinator.localized("quickchat.v2.picker.protected_marquee")
-                    : dimsLabel
+                snippet: dimsLabel
             )
             completeSelection(selection, initialText: "")
 
@@ -421,17 +417,18 @@ public final class QuickChatCoordinator {
         if isReturningToMiniChatAfterRepick {
             isReturningToMiniChatAfterRepick = false
             pickerController.hideImmediately()
-            let display = makeContextDisplay(for: selection, screenshot: nil, isCapturing: !selection.isProtected)
+            let display = makeContextDisplay(for: selection, screenshot: nil, isCapturing: true)
             stage = .miniChatExpanded
             floatingPanelController.restoreMiniChatAfterRepick(pendingContext: display, hasReadyScreenshot: false)
             var excludedSet: Set<CGWindowID> = []
-            // Only exclude genuinely visible window IDs so ShareableContentCache never spuriously invalidates.
+            // Only exclude genuinely visible QuickChat window IDs so ShareableContentCache never spuriously invalidates.
             if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 excludedSet.insert(CGWindowID(floatingPanelController.panel.windowNumber))
             }
-            if !selection.isProtected && !selection.snapshot.privateBrowsingRedacted {
-                startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(excludedSet))
+            if let flightID = flyBackAnimator.activeFlightWindowID {
+                excludedSet.insert(flightID)
             }
+            startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(excludedSet))
             return
         }
 
@@ -455,12 +452,14 @@ public final class QuickChatCoordinator {
             pickerController.lockSelectionForStage2(
                 appKitRect: selection.appKitRect,
                 bot: resolvedBot,
-                isProtected: selection.isProtected,
                 isCustomRegion: selection.isCustomRegion
             )
             var ids = pickerController.overlayWindowNumbers
             if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 ids.insert(CGWindowID(floatingPanelController.panel.windowNumber))
+            }
+            if let flightID = flyBackAnimator.activeFlightWindowID {
+                ids.insert(flightID)
             }
             excludedWindowIDs = Array(ids)
         } else {
@@ -470,11 +469,8 @@ public final class QuickChatCoordinator {
 
         let anchorPoint = selection.map { CGPoint(x: $0.appKitRect.midX, y: $0.appKitRect.midY) }
         let visibleFrame = activeScreenVisibleFrameProvider(anchorPoint)
-        let shouldCapture = (selection != nil)
-            && !(selection?.isProtected ?? true)
-            && !(selection?.snapshot.privateBrowsingRedacted ?? false)
         let contextDisplay = selection.map {
-            makeContextDisplay(for: $0, screenshot: nil, isCapturing: shouldCapture)
+            makeContextDisplay(for: $0, screenshot: nil, isCapturing: true)
         }
 
         floatingPanelController.presentCapsule(
@@ -489,10 +485,13 @@ public final class QuickChatCoordinator {
 
         installStage2DismissMonitorsIfNeeded()
 
-        if let selection, !selection.isProtected, !selection.snapshot.privateBrowsingRedacted {
+        if let selection {
             var allExcluded = Set(excludedWindowIDs)
             if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 allExcluded.insert(CGWindowID(floatingPanelController.panel.windowNumber))
+            }
+            if let flightID = flyBackAnimator.activeFlightWindowID {
+                allExcluded.insert(flightID)
             }
             startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(allExcluded))
         }
@@ -741,15 +740,13 @@ public final class QuickChatCoordinator {
     // MARK: - Background Region Capture (User-Initiated TCC Only)
 
     /// Captures the picked element or drag marquee asynchronously in the background.
-    /// Critical permission rule (PRD / Spec §2.2):
+    /// Critical permission rule:
     /// User-initiated Stage 1 picks are governed ONLY by macOS TCC (`CGPreflightScreenCaptureAccess`)
-    /// and `ForbiddenTargets` / `AXSecureTextField` — NEVER blocked by `allowScreenCapture` or `quickChatAutoContext`!
+    /// — NEVER blocked by `allowScreenCapture` or `quickChatAutoContext`!
     private func startBackgroundRegionCapture(
         for selection: QuickChatPickedSelection,
         excludingWindowIDs: [CGWindowID]
     ) {
-        // R1-P0-1 secondary defense: never capture protected or private-browsing windows.
-        guard !selection.isProtected, !selection.snapshot.privateBrowsingRedacted else { return }
         guard isScreenRecordingGrantedProvider() else {
             return
         }
@@ -809,10 +806,7 @@ public final class QuickChatCoordinator {
     // MARK: - Ephemeral Payload & Source Badge Construction
 
     public func buildOutboundEphemeralContext() -> QuickChatEphemeralContextDTO? {
-        guard let selection = activeSelection,
-              !selection.isProtected,
-              !selection.snapshot.privateBrowsingRedacted
-        else { return nil }
+        guard let selection = activeSelection else { return nil }
         let snap = selection.snapshot
         let screenshotB64 = capturedScreenshot.flatMap { $0.data.isEmpty ? nil : $0.data.base64EncodedString() }
         let screenshotMime = screenshotB64 != nil ? capturedScreenshot?.mediaType : nil
@@ -829,10 +823,7 @@ public final class QuickChatCoordinator {
     }
 
     public func buildSourceBadgeForCurrentSelection(botID: String? = nil) -> EphemeralMessageSourceBadge? {
-        guard let selection = activeSelection,
-              !selection.isProtected,
-              !selection.snapshot.privateBrowsingRedacted
-        else { return nil }
+        guard let selection = activeSelection else { return nil }
         let snap = selection.snapshot
         let thumbPNG = selection.isCustomRegion ? makeSmallBadgeThumbnailPNG(from: capturedScreenshot?.thumbnailImage) : nil
         let previewData = makeBoundedPreviewData(from: capturedScreenshot)
@@ -944,9 +935,7 @@ public final class QuickChatCoordinator {
             appName: appName,
             snippet: selection.snippet,
             isCustomRegion: selection.isCustomRegion,
-            isProtected: selection.isProtected,
-            isCapturingScreenshot: isCapturing,
-            captureNoticeText: selection.isProtected ? selection.snippet : nil
+            isCapturingScreenshot: isCapturing
         )
     }
 
