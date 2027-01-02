@@ -147,6 +147,7 @@ public struct DocumentPickerSheet: UIViewControllerRepresentable {
             .commaSeparatedText,
             .tabSeparatedText,
             .html,
+            .zip,
             .png,
             .jpeg,
             .webP,
@@ -156,7 +157,7 @@ public struct DocumentPickerSheet: UIViewControllerRepresentable {
         ]
         var seen = Set(types)
         for ext in [
-            "md", "markdown", "docx", "xlsx", "pptx",
+            "md", "markdown", "skill", "docx", "xlsx", "pptx",
             "yaml", "yml", "toml", "ini", "log", "sql",
             "go", "swift", "ts", "tsx", "js", "py", "rs",
             "java", "kt", "sh", "css", "proto", "graphql", "rst", "tex",

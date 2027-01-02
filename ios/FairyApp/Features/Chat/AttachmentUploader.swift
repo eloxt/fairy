@@ -443,13 +443,24 @@ public final class AttachmentUploader: ObservableObject {
                 if accessed { url.stopAccessingSecurityScopedResource() }
             }
             let ext = url.pathExtension.lowercased()
-            let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+            let mime = Self.resolveDocumentMIMEType(forExtension: ext)
             stageAndUpload(
                 sourceURL: url,
                 filename: url.lastPathComponent,
                 mimeType: mime,
                 copyIntoStaging: true
             )
+        }
+    }
+
+    public nonisolated static func resolveDocumentMIMEType(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "skill", "zip":
+            return "application/zip"
+        case "md", "markdown":
+            return "text/markdown"
+        default:
+            return UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
         }
     }
 

@@ -1,5 +1,6 @@
 import FairyCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Pure sequential transition state machine for presenting `ConnectionsSheet`
 /// only after `EmailAutomationDetailSheet` finishes dismissing, preventing UIKit
@@ -92,6 +93,19 @@ public struct BotDetailSheet: View {
     @State private var togglingEmailAutomationIDs: Set<String> = []
     @State private var emailSheetTransition = EmailAutomationSheetTransitionState()
 
+    // Bot skills state (V4.5 Phase 2, strictly private `scope == .bot` only, zero badges, zero capacity bar)
+    @State private var botSkills: [SkillSummaryDTO] = []
+    @State private var togglingSkillIDs: Set<String> = []
+    @State private var activeSkillEditorMode: SkillEditorSheet.Mode?
+    @State private var showSkillFileImporter = false
+    @State private var isImportingSkill = false
+    @State private var skillErrorMessage: String?
+    @State private var skillAdaptationHints: [SkillAdaptationHint] = []
+    @State private var pendingDeleteSkill: SkillSummaryDTO?
+    @State private var pendingOverwriteUpload: PackagedSkillUpload?
+    @State private var pendingOverwriteDetails: SkillSlugConflictDetails?
+    @State private var showOverwriteConfirm = false
+
     // Bot MCP state
     @State private var botMCPServers: [UserMCPServerDTO] = []
     @State private var allowPersonalMCP = true
@@ -107,6 +121,45 @@ public struct BotDetailSheet: View {
     public init(session: AppSessionController, botID: String) {
         self.session = session
         self.botID = botID
+    }
+
+    public static func skillDeleteDialogTitle(skillName: String, locale: String) -> String {
+        FairyL10n.string("skill.delete.title", locale: locale, args: ["name": skillName])
+    }
+
+    public static func skillDeleteDialogMessage(locale: String) -> String {
+        FairyL10n.string("skill.delete.message", locale: locale)
+    }
+
+    public static var skillImportContentTypes: [UTType] {
+        var types: [UTType] = [.plainText, .zip]
+        var seen = Set(types)
+        for ext in ["md", "markdown", "skill"] {
+            if let ut = UTType(filenameExtension: ext), seen.insert(ut).inserted {
+                types.append(ut)
+            }
+        }
+        if seen.insert(.data).inserted {
+            types.append(.data)
+        }
+        return types
+    }
+
+    /// Defense-in-depth filter ensuring single-bot settings never renders global skills.
+    public static func filterBotScopedSkills(_ skills: [SkillSummaryDTO]) -> [SkillSummaryDTO] {
+        skills.filter { $0.scope == .bot }
+    }
+
+    /// Zero-badge single-line subtitle for a bot skill row.
+    public static func skillSubtitle(for skill: SkillSummaryDTO, locale: String) -> String {
+        let count = skill.fileCount + skill.assetCount
+        guard count > 0 else { return skill.description }
+        let suffix = FairyL10n.string(
+            "skill.companion_count_inline",
+            locale: locale,
+            args: ["count": "\(count)"]
+        )
+        return "\(skill.description) · \(suffix)"
     }
 
     private var localeCode: String {
@@ -265,6 +318,73 @@ public struct BotDetailSheet: View {
                     await updateBotMCP(serverID: server.id, request: req)
                 }
             }
+            .sheet(item: $activeSkillEditorMode) { mode in
+                SkillEditorSheet(
+                    session: session,
+                    botID: botID,
+                    mode: mode,
+                    localeCode: localeCode
+                ) { saved in
+                    upsertBotSkillSummary(saved.summary)
+                    skillAdaptationHints = saved.effectiveAdaptationHints
+                    skillErrorMessage = nil
+                }
+            }
+            .fileImporter(
+                isPresented: $showSkillFileImporter,
+                allowedContentTypes: Self.skillImportContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleSkillFileImportResult(result)
+            }
+            .confirmationDialog(
+                Self.skillDeleteDialogTitle(skillName: pendingDeleteSkill?.name ?? "", locale: localeCode),
+                isPresented: Binding(
+                    get: { pendingDeleteSkill != nil },
+                    set: { if !$0 { pendingDeleteSkill = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let skill = pendingDeleteSkill {
+                    Button(FairyL10n.string("common.delete", locale: localeCode), role: .destructive) {
+                        pendingDeleteSkill = nil
+                        Task { await deleteBotSkill(skill) }
+                    }
+                }
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {
+                    pendingDeleteSkill = nil
+                }
+            } message: {
+                if pendingDeleteSkill != nil {
+                    Text(Self.skillDeleteDialogMessage(locale: localeCode))
+                }
+            }
+            .alert(
+                FairyL10n.string("skill.overwrite.title", locale: localeCode),
+                isPresented: $showOverwriteConfirm
+            ) {
+                Button(
+                    FairyL10n.string("skill.overwrite.confirm", locale: localeCode),
+                    role: .destructive
+                ) {
+                    confirmOverwriteImport()
+                }
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {
+                    pendingOverwriteUpload = nil
+                    pendingOverwriteDetails = nil
+                }
+            } message: {
+                let existingName = pendingOverwriteDetails?.existingName
+                    ?? pendingOverwriteDetails?.slug
+                    ?? ""
+                Text(
+                    FairyL10n.string(
+                        "skill.overwrite.message",
+                        locale: localeCode,
+                        args: ["name": existingName]
+                    )
+                )
+            }
             .confirmationDialog(
                 FairyL10n.string(
                     "drawer.delete_bot.title",
@@ -308,7 +428,14 @@ public struct BotDetailSheet: View {
                 await loadMemories()
                 await loadSchedules()
                 await loadEmailAutomations()
+                await loadBotSkills()
                 await loadBotMCPServers()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FairyBotSkillsDidUpdate"))) { note in
+                if let noteBotID = note.userInfo?["bot_id"] as? String, !noteBotID.isEmpty, noteBotID != botID {
+                    return
+                }
+                Task { await loadBotSkills() }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FairyEmailAutomationsDidUpdate"))) { note in
                 if let noteBotID = note.userInfo?["bot_id"] as? String, !noteBotID.isEmpty, noteBotID != botID {
@@ -690,10 +817,12 @@ public struct BotDetailSheet: View {
         .padding(.vertical, 2)
     }
 
-    // MARK: - Tab 3: Settings (Bot Streamable HTTP MCP + Danger Delete Non-Default)
+    // MARK: - Tab 3: Settings (Bot Private Skills + Streamable HTTP MCP + Danger Delete Non-Default)
 
     private var settingsTabContent: some View {
         List {
+            skillsSettingsSection
+
             Section {
                 if botMCPServers.isEmpty {
                     Text(FairyL10n.string("bot_detail.mcp.empty", locale: localeCode))
@@ -783,7 +912,113 @@ public struct BotDetailSheet: View {
             }
         }
         .listStyle(.insetGrouped)
-        .refreshable { await loadBotMCPServers() }
+        .refreshable {
+            await loadBotSkills()
+            await loadBotMCPServers()
+        }
+    }
+
+    private var skillsSettingsSection: some View {
+        Section {
+            if !skillAdaptationHints.isEmpty {
+                SkillAdaptationHintsRowIOS(hints: skillAdaptationHints, localeCode: localeCode)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            }
+
+            if botSkills.isEmpty {
+                Text(FairyL10n.string("skill.empty.ios", locale: localeCode))
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(MonochromeTokens.inkMuted)
+            } else {
+                ForEach(botSkills) { skill in
+                    skillRow(skill)
+                }
+            }
+
+            Menu {
+                Button {
+                    showSkillFileImporter = true
+                } label: {
+                    Label(
+                        FairyL10n.string("skill.action.import_file", locale: localeCode),
+                        systemImage: "doc.badge.plus"
+                    )
+                }
+                Button {
+                    activeSkillEditorMode = .create
+                } label: {
+                    Label(
+                        FairyL10n.string("skill.action.new", locale: localeCode),
+                        systemImage: "plus"
+                    )
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label(
+                        FairyL10n.string("skill.action.add", locale: localeCode),
+                        systemImage: "plus.circle"
+                    )
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                    Spacer()
+                    if isImportingSkill {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isImportingSkill)
+        } header: {
+            Text(FairyL10n.string("skill.section.title", locale: localeCode))
+        } footer: {
+            if let skillErrorMessage {
+                Text(skillErrorMessage)
+                    .foregroundStyle(MonochromeTokens.semanticDanger)
+            }
+        }
+    }
+
+    private func skillRow(_ skill: SkillSummaryDTO) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                activeSkillEditorMode = .edit(skillID: skill.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(skill.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                        .lineLimit(1)
+                    Text(Self.skillSubtitle(for: skill, locale: localeCode))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(MonochromeTokens.inkMuted)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { skill.isEnabled },
+                    set: { enabled in
+                        FairyHaptics.selection()
+                        Task { await setSkillEnabled(skill, enabled: enabled) }
+                    }
+                )
+            )
+            .labelsHidden()
+            .disabled(togglingSkillIDs.contains(skill.id))
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                pendingDeleteSkill = skill
+            } label: {
+                Label(FairyL10n.string("common.delete", locale: localeCode), systemImage: "trash")
+            }
+        }
     }
 
     private func mcpPill(_ text: String) -> some View {
@@ -1015,6 +1250,176 @@ public struct BotDetailSheet: View {
             let err = FairyErrorLocalizer.localize(error, locale: localeCode)
             setStatusBanner(err, isError: true)
             return err
+        }
+    }
+
+    private func loadBotSkills() async {
+        guard let client = session.apiClient else { return }
+        if let resp = try? await client.listBotSkills(botID: botID) {
+            botSkills = Self.filterBotScopedSkills(resp.skills)
+        }
+    }
+
+    private func upsertBotSkillSummary(_ summary: SkillSummaryDTO) {
+        guard summary.scope == .bot else { return }
+        if let idx = botSkills.firstIndex(where: { $0.id == summary.id }) {
+            botSkills[idx] = summary
+        } else {
+            botSkills.append(summary)
+        }
+    }
+
+    private func setSkillEnabled(_ skill: SkillSummaryDTO, enabled: Bool) async {
+        guard !togglingSkillIDs.contains(skill.id) else { return }
+        guard let client = session.apiClient else {
+            skillErrorMessage = FairyL10n.string("session.error.not_connected", locale: localeCode)
+            return
+        }
+        togglingSkillIDs.insert(skill.id)
+        defer { togglingSkillIDs.remove(skill.id) }
+
+        if let idx = botSkills.firstIndex(where: { $0.id == skill.id }) {
+            botSkills[idx] = skill.withEnabled(enabled)
+        }
+
+        do {
+            let updated = try await client.updateBotSkill(
+                botID: botID,
+                skillID: skill.id,
+                request: UpdateBotSkillRequest(expectedVersion: skill.version, isEnabled: enabled)
+            )
+            upsertBotSkillSummary(updated.summary)
+            skillErrorMessage = nil
+        } catch {
+            if let idx = botSkills.firstIndex(where: { $0.id == skill.id }) {
+                botSkills[idx] = skill
+            }
+            FairyHaptics.error()
+            skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
+            if let apiError = error as? FairyAPIError, apiError.isSkillVersionConflict {
+                await loadBotSkills()
+            }
+        }
+    }
+
+    private func deleteBotSkill(_ skill: SkillSummaryDTO) async {
+        guard let client = session.apiClient else {
+            skillErrorMessage = FairyL10n.string("session.error.not_connected", locale: localeCode)
+            return
+        }
+        do {
+            _ = try await client.deleteBotSkill(botID: botID, skillID: skill.id)
+            botSkills.removeAll { $0.id == skill.id }
+            skillErrorMessage = nil
+            FairyHaptics.warning()
+        } catch {
+            FairyHaptics.error()
+            skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private func handleSkillFileImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            Task { await importSkillFromSecurityScopedURL(url) }
+        case .failure(let error):
+            FairyHaptics.error()
+            skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private func importSkillFromSecurityScopedURL(_ url: URL) async {
+        guard !isImportingSkill else { return }
+        isImportingSkill = true
+        skillErrorMessage = nil
+        skillAdaptationHints = []
+        defer { isImportingSkill = false }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let upload = try await Self.prepareCoordinatedSkillUpload(from: url)
+            await uploadPreparedSkill(upload, overwrite: false)
+        } catch {
+            FairyHaptics.error()
+            skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private static func prepareCoordinatedSkillUpload(from url: URL) async throws -> PackagedSkillUpload {
+        try await Task.detached(priority: .userInitiated) {
+            var coordinatorError: NSError?
+            var result: Result<PackagedSkillUpload, Error>?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+                do {
+                    result = .success(try SkillZipPackager.prepareUpload(from: coordinatedURL))
+                } catch {
+                    result = .failure(error)
+                }
+            }
+            if let coordinatorError {
+                throw SkillPackageError.unreadableSource(coordinatorError.localizedDescription)
+            }
+            switch result {
+            case .success(let upload):
+                return upload
+            case .failure(let error):
+                throw error
+            case nil:
+                throw SkillPackageError.unreadableSource("File coordination returned no result")
+            }
+        }.value
+    }
+
+    private func confirmOverwriteImport() {
+        guard !isImportingSkill, let upload = pendingOverwriteUpload else { return }
+        pendingOverwriteUpload = nil
+        pendingOverwriteDetails = nil
+        Task {
+            isImportingSkill = true
+            skillErrorMessage = nil
+            defer { isImportingSkill = false }
+            await uploadPreparedSkill(upload, overwrite: true)
+        }
+    }
+
+    private func uploadPreparedSkill(_ upload: PackagedSkillUpload, overwrite: Bool) async {
+        guard let client = session.apiClient else {
+            skillErrorMessage = FairyL10n.string("session.error.not_connected", locale: localeCode)
+            return
+        }
+        do {
+            let imported = try await client.importBotSkill(
+                botID: botID,
+                data: upload.data,
+                filename: upload.filename,
+                mimeType: upload.mimeType,
+                isEnabled: true,
+                overwrite: overwrite
+            )
+            upsertBotSkillSummary(imported.summary)
+            skillAdaptationHints = imported.effectiveAdaptationHints
+            skillErrorMessage = nil
+            FairyHaptics.success()
+        } catch let apiError as FairyAPIError where !overwrite && apiError.isSkillSlugConflict {
+            pendingOverwriteUpload = upload
+            pendingOverwriteDetails = apiError.skillSlugConflictDetails
+                ?? SkillSlugConflictDetails(slug: "", existingID: nil, existingName: upload.filename)
+            // Yield past `.fileImporter` dismissal transition so SwiftUI does not drop the alert.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if pendingOverwriteUpload != nil {
+                showOverwriteConfirm = true
+            }
+        } catch {
+            FairyHaptics.error()
+            skillErrorMessage = SkillErrorLocalizer.localize(error, locale: localeCode)
         }
     }
 

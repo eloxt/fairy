@@ -648,8 +648,17 @@ public final class ThreadStore {
         }
 
         let filename = fileURL.lastPathComponent
-        let utType = UTType(filenameExtension: fileURL.pathExtension)
-        let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
+        let ext = fileURL.pathExtension.lowercased()
+        let utType = UTType(filenameExtension: ext)
+        let mimeType: String
+        switch ext {
+        case "skill", "zip":
+            mimeType = "application/zip"
+        case "md", "markdown":
+            mimeType = "text/markdown"
+        default:
+            mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
+        }
         let isImage = utType?.conforms(to: .image) ?? false
         let thumbData: Data? = isImage ? makeThumbnailJPEGData(fromFileURL: fileURL) : nil
 

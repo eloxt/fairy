@@ -889,6 +889,121 @@ public final class FairyAPIClient: Sendable {
         )
     }
 
+    // MARK: - Bot Skills (V4.5)
+
+    public func listBotSkills(botID: String) async throws -> SkillListResponse {
+        try await requestJSON(
+            method: "GET",
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills",
+            authenticated: true
+        )
+    }
+
+    public func getBotSkill(botID: String, skillID: String) async throws -> SkillDetailDTO {
+        try await requestJSON(
+            method: "GET",
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills/\(try escapePathSegment(skillID))",
+            authenticated: true
+        )
+    }
+
+    public func createBotSkill(botID: String, request: CreateBotSkillRequest) async throws -> SkillDetailDTO {
+        try await requestJSON(
+            method: "POST",
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func updateBotSkill(botID: String, skillID: String, request: UpdateBotSkillRequest) async throws -> SkillDetailDTO {
+        try await requestJSON(
+            method: "PATCH",
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills/\(try escapePathSegment(skillID))",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func deleteBotSkill(botID: String, skillID: String) async throws -> DeletedResponse {
+        try await requestJSON(
+            method: "DELETE",
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills/\(try escapePathSegment(skillID))",
+            authenticated: true
+        )
+    }
+
+    public func importBotSkill(
+        botID: String,
+        data: Data,
+        filename: String,
+        mimeType: String,
+        isEnabled: Bool? = nil,
+        overwrite: Bool = false
+    ) async throws -> SkillDetailDTO {
+        var queryItems: [URLQueryItem] = []
+        if overwrite {
+            queryItems.append(URLQueryItem(name: "overwrite", value: "true"))
+        }
+        let endpointURL = try Self.makeEndpointURL(
+            baseURL: baseURL,
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills/import",
+            queryItems: queryItems
+        )
+        let boundary = "FairySkillBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var formFields: [(String, String)] = []
+        if let isEnabled {
+            formFields.append(("is_enabled", isEnabled ? "true" : "false"))
+        }
+        let bodyData = Self.buildMultipartMemoryBody(
+            data: data,
+            fieldName: "file",
+            filename: filename,
+            mimeType: mimeType,
+            textFields: formFields,
+            boundary: boundary
+        )
+        let response = try await executeWithAuthRetry(authenticated: true) { token in
+            var headers = self.baseHeaders(accessToken: token, accept: "application/json")
+            headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+            let req = HTTPRequest(
+                method: "POST",
+                url: endpointURL,
+                headers: headers,
+                body: bodyData,
+                timeoutInterval: 120
+            )
+            return try await self.transport.send(req)
+        }
+        return try Self.decodeEnvelope(response)
+    }
+
+    public func exportBotSkillZip(
+        botID: String,
+        skillID: String,
+        fallbackSlug: String? = nil
+    ) async throws -> SkillExportPayload {
+        let endpointURL = try Self.makeEndpointURL(
+            baseURL: baseURL,
+            path: "/v1/bots/\(try escapePathSegment(botID))/skills/\(try escapePathSegment(skillID))/export"
+        )
+        let response = try await executeWithAuthRetry(authenticated: true) { token in
+            var headers = self.baseHeaders(accessToken: token, accept: "application/zip")
+            headers["Cache-Control"] = "no-store"
+            let req = HTTPRequest(method: "GET", url: endpointURL, headers: headers, timeoutInterval: 60)
+            return try await self.transport.send(req)
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            let apiErr = (try? FairyJSON.decoder.decode(APIResponse<EmptyResponseData>.self, from: response.body))?.error
+            throw FairyAPIError.httpError(statusCode: response.statusCode, apiError: apiErr)
+        }
+        let contentType = Self.headerValue(named: "Content-Type", in: response.headers) ?? "application/zip"
+        let disposition = Self.headerValue(named: "Content-Disposition", in: response.headers)
+        let fallbackName = Self.sanitizedFallbackZipFilename(from: fallbackSlug)
+        let resolvedFilename = Self.parseContentDispositionFilename(disposition) ?? fallbackName
+        return SkillExportPayload(data: response.body, filename: resolvedFilename, contentType: contentType)
+    }
+
     // MARK: - Usage
 
     public func getMyUsage() async throws -> UsageSummaryDTO {
@@ -1238,5 +1353,131 @@ public final class FairyAPIClient: Sendable {
 
     private static func tempMultipartPath(_ url: URL) -> String {
         url.path
+    }
+
+    public static func buildMultipartMemoryBody(
+        data: Data,
+        fieldName: String,
+        filename: String,
+        mimeType: String,
+        textFields: [(String, String)] = [],
+        boundary: String
+    ) -> Data {
+        let safeFieldName = sanitizeMultipartQuotedParam(fieldName, fallback: "file")
+        let safeFilename = sanitizeMultipartQuotedParam(filename, fallback: "upload.bin")
+        // Truncate MIME type at the first CR/LF scalar so CRLF header-injection payloads are dropped cleanly.
+        let firstMimeLine = String(
+            mimeType.unicodeScalars.prefix(while: { $0 != "\r" && $0 != "\n" })
+        )
+        let safeMime = stripControlCharacters(firstMimeLine)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMime = safeMime.isEmpty ? "application/octet-stream" : safeMime
+
+        var body = Data()
+        for (name, value) in textFields {
+            let safeName = sanitizeMultipartQuotedParam(name, fallback: "field")
+            let part = "--\(boundary)\r\n"
+                + "Content-Disposition: form-data; name=\"\(safeName)\"\r\n\r\n"
+                + "\(value)\r\n"
+            body.append(Data(part.utf8))
+        }
+        let fileHeader = "--\(boundary)\r\n"
+            + "Content-Disposition: form-data; name=\"\(safeFieldName)\"; filename=\"\(safeFilename)\"\r\n"
+            + "Content-Type: \(resolvedMime)\r\n\r\n"
+        body.append(Data(fileHeader.utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return body
+    }
+
+    private static func stripControlCharacters(_ raw: String) -> String {
+        String(
+            raw.unicodeScalars.filter { scalar in
+                scalar.value >= 0x20 && scalar.value != 0x7F
+            }
+        )
+    }
+
+    private static func sanitizeMultipartQuotedParam(_ raw: String, fallback: String) -> String {
+        let cleaned = stripControlCharacters(raw)
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\"", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    public static func sanitizedFallbackZipFilename(from fallbackSlug: String?) -> String {
+        guard let raw = fallbackSlug else { return "skill.zip" }
+        let stripped = stripControlCharacters(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.lowercased() == ".zip" {
+            return "skill.zip"
+        }
+        let normalized = stripped
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".- \t"))
+        guard !normalized.isEmpty else { return "skill.zip" }
+        let lower = normalized.lowercased()
+        if lower == "zip" && stripped.hasPrefix(".") {
+            return "skill.zip"
+        }
+        let candidate = lower.hasSuffix(".zip") ? normalized : "\(normalized).zip"
+        guard let validated = sanitizeDownloadFilename(candidate),
+              validated.lowercased() != ".zip" else {
+            return "skill.zip"
+        }
+        return validated
+    }
+
+    public static func parseContentDispositionFilename(_ header: String?) -> String? {
+        guard let header, !header.isEmpty else { return nil }
+        let parts = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var fallbackQuoted: String?
+        for part in parts {
+            let lower = part.lowercased()
+            if lower.hasPrefix("filename*=") {
+                let rawValue = String(part.dropFirst("filename*=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                let encodedPart: String
+                if let range = rawValue.range(of: "''") {
+                    encodedPart = String(rawValue[range.upperBound...])
+                } else {
+                    encodedPart = rawValue
+                }
+                let decoded = encodedPart.removingPercentEncoding ?? encodedPart
+                if let clean = sanitizeDownloadFilename(decoded) {
+                    return clean
+                }
+            } else if lower.hasPrefix("filename=") {
+                let rawValue = String(part.dropFirst("filename=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                fallbackQuoted = sanitizeDownloadFilename(rawValue)
+            }
+        }
+        return fallbackQuoted
+    }
+
+    private static func sanitizeDownloadFilename(_ raw: String) -> String? {
+        let stripped = stripControlCharacters(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return nil }
+        let lastComponent = stripped
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .last
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !lastComponent.isEmpty,
+              lastComponent != ".",
+              lastComponent != "..",
+              lastComponent.lowercased() != ".zip" else {
+            return nil
+        }
+        // Reject hidden dot-only filenames (e.g. "...") or leading-dot ".zip".
+        if lastComponent.allSatisfy({ $0 == "." }) {
+            return nil
+        }
+        return lastComponent
     }
 }

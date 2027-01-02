@@ -112,8 +112,11 @@ public enum FairyErrorLocalizer {
         }
     }
 
-    /// Localizes any `Error`, prioritizing `FairyAPIError` before falling back to localized transport/unknown copy.
+    /// Localizes any `Error`, prioritizing `SkillPackageError` and `FairyAPIError` before falling back to localized transport/unknown copy.
     public static func localize(_ error: Error, locale: String? = nil) -> String {
+        if let pkgError = error as? SkillPackageError {
+            return SkillErrorLocalizer.localize(pkgError, locale: locale)
+        }
         if let apiError = error as? FairyAPIError {
             return localize(apiError, locale: locale)
         }
