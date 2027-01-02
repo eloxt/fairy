@@ -707,6 +707,24 @@ public final class WorkspaceStore {
                 userInfo: userInfo.isEmpty ? nil : userInfo
             )
 
+        case .botSkillsUpdated:
+            // Silent refresh for any open Bot Settings panel; strictly zero unread bump or sidebar reorder.
+            var userInfo: [AnyHashable: Any] = [:]
+            if let decoded = try? envelope.data?.decode(BotSkillsUpdatedEventData.self) {
+                if !decoded.botID.isEmpty {
+                    userInfo["bot_id"] = decoded.botID
+                }
+                if !decoded.skillID.isEmpty {
+                    userInfo["skill_id"] = decoded.skillID
+                }
+                userInfo["op"] = decoded.op.rawValue
+            }
+            NotificationCenter.default.post(
+                name: .fairyBotSkillsDidUpdate,
+                object: nil,
+                userInfo: userInfo.isEmpty ? nil : userInfo
+            )
+
         default:
             break
         }
@@ -745,6 +763,16 @@ public final class WorkspaceStore {
             if let handoff = try? event.payload?.decode(BrowserHandoffDTO.self) {
                 threadStore.applyBrowserHandoffUpdate(botID: handoff.botID, handoff: handoff)
             }
+        case .skill:
+            var userInfo: [AnyHashable: Any] = ["skill_id": event.entityID, "op": event.op.rawValue]
+            if let decoded = try? event.payload?.decode(BotSkillsUpdatedEventData.self), !decoded.botID.isEmpty {
+                userInfo["bot_id"] = decoded.botID
+            }
+            NotificationCenter.default.post(
+                name: .fairyBotSkillsDidUpdate,
+                object: nil,
+                userInfo: userInfo
+            )
         default:
             break
         }
@@ -859,5 +887,6 @@ public final class WorkspaceStore {
 public extension Notification.Name {
     static let fairyConnectionsDidUpdate = Notification.Name("FairyConnectionsDidUpdate")
     static let fairyEmailAutomationsDidUpdate = Notification.Name("FairyEmailAutomationsDidUpdate")
+    static let fairyBotSkillsDidUpdate = Notification.Name("FairyBotSkillsDidUpdate")
     static let fairyOpenConnectionsRequested = Notification.Name("FairyOpenConnectionsRequested")
 }
