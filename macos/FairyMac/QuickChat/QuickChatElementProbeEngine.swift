@@ -1201,6 +1201,40 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
 
     // MARK: - Same-Process Zero-IPC Direct NSWindow Probing
 
+    private static let selAccessibilityRole = NSSelectorFromString("accessibilityRole")
+    private static let selAccessibilitySubrole = NSSelectorFromString("accessibilitySubrole")
+    private static let selAccessibilityTitle = NSSelectorFromString("accessibilityTitle")
+    private static let selAccessibilityLabel = NSSelectorFromString("accessibilityLabel")
+    private static let selAccessibilityValue = NSSelectorFromString("accessibilityValue")
+    private static let selAccessibilityChildren = NSSelectorFromString("accessibilityChildren")
+    private static let selAccessibilityParent = NSSelectorFromString("accessibilityParent")
+    private static let selAccessibilityAttributeValue = NSSelectorFromString("accessibilityAttributeValue:")
+    private static let selAccessibilitySetValueForAttribute = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+
+    @MainActor
+    private static var didEnsureInProcessEnhancedUI = false
+
+    /// Lazily materializes this process's SwiftUI `NSHostingView` accessibility hierarchy via
+    /// zero-IPC in-process AppKit API when VoiceOver is inactive. Never calls `AXUIElementCreateApplication(ownPID)`
+    /// and never disables any existing accessibility setting.
+    @MainActor
+    @discardableResult
+    internal static func ensureInProcessEnhancedAccessibilityEnabled() -> Bool {
+        guard !didEnsureInProcessEnhancedUI, let app = NSApp else { return false }
+        didEnsureInProcessEnhancedUI = true
+        if app.responds(to: selAccessibilityAttributeValue),
+           let existing = app.perform(selAccessibilityAttributeValue, with: "AXEnhancedUserInterface")?.takeUnretainedValue() as? NSNumber,
+           existing.boolValue
+        {
+            return false
+        }
+        if app.responds(to: selAccessibilitySetValueForAttribute) {
+            _ = app.perform(selAccessibilitySetValueForAttribute, with: kCFBooleanTrue, with: "AXEnhancedUserInterface")
+            return true
+        }
+        return false
+    }
+
     private func runOnMainThreadWithDeadline<T: Sendable>(
         deadline: TimeInterval,
         fallback: T,
@@ -1217,6 +1251,10 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         let resultBox = OSAllocatedUnfairLock<T?>(initialState: nil)
         let semaphore = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
+            guard SCKWatch.monotonicNow() < deadline else {
+                semaphore.signal()
+                return
+            }
             let value = MainActor.assumeIsolated {
                 body()
             }
@@ -1284,6 +1322,8 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             return []
         }
 
+        let didJustEnableEnhancedUI = ensureInProcessEnhancedAccessibilityEnabled()
+
         let effectivePrimaryH = primaryScreenHeight > 0
             ? primaryScreenHeight
             : QuickChatCoordinateSpace.primaryScreenHeight()
@@ -1295,7 +1335,14 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             : max(1, effectiveWindowBounds.width * effectiveWindowBounds.height)
 
         let appKitPoint = QuickChatCoordinateSpace.cgToAppKit(point: cgPoint, primaryHeight: effectivePrimaryH)
-        guard let hitObj = targetWindow.accessibilityHitTest(appKitPoint) as AnyObject? else {
+        var hitObj = targetWindow.accessibilityHitTest(appKitPoint) as AnyObject?
+        if didJustEnableEnhancedUI, let currentHit = hitObj, currentHit is NSView,
+           inProcessAccessibilityChildren(currentHit).isEmpty
+        {
+            targetWindow.contentView?.layoutSubtreeIfNeeded()
+            hitObj = (targetWindow.accessibilityHitTest(appKitPoint) as AnyObject?) ?? currentHit
+        }
+        guard let hitObj else {
             return []
         }
 
@@ -1392,20 +1439,54 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
     }
 
     @MainActor
+    private static func inProcessPerformObjectSelector(_ obj: AnyObject, _ selector: Selector) -> Any? {
+        guard let nsObj = obj as? NSObject, nsObj.responds(to: selector) else {
+            return nil
+        }
+        return nsObj.perform(selector)?.takeUnretainedValue()
+    }
+
+    @MainActor
     private static func inProcessAccessibilityRole(_ obj: AnyObject) -> String {
         if let proto = obj as? NSAccessibilityProtocol, let role = proto.accessibilityRole() {
             return role.rawValue
+        }
+        if let raw = inProcessPerformObjectSelector(obj, selAccessibilityRole) {
+            if let role = raw as? NSAccessibility.Role {
+                return role.rawValue
+            }
+            if let str = raw as? String {
+                return str
+            }
+            if let nsStr = raw as? NSString {
+                return nsStr as String
+            }
         }
         return ""
     }
 
     @MainActor
     private static func inProcessAccessibilitySubrole(_ obj: AnyObject) -> String? {
-        guard let proto = obj as? NSAccessibilityProtocol, let subrole = proto.accessibilitySubrole() else {
-            return nil
+        if let proto = obj as? NSAccessibilityProtocol, let subrole = proto.accessibilitySubrole() {
+            let raw = subrole.rawValue
+            return raw.isEmpty ? nil : raw
         }
-        let raw = subrole.rawValue
-        return raw.isEmpty ? nil : raw
+        if let raw = inProcessPerformObjectSelector(obj, selAccessibilitySubrole) {
+            let resolved: String?
+            if let subrole = raw as? NSAccessibility.Subrole {
+                resolved = subrole.rawValue
+            } else if let str = raw as? String {
+                resolved = str
+            } else if let nsStr = raw as? NSString {
+                resolved = nsStr as String
+            } else {
+                resolved = nil
+            }
+            if let resolved, !resolved.isEmpty {
+                return resolved
+            }
+        }
+        return nil
     }
 
     @MainActor
@@ -1424,43 +1505,95 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
 
     @MainActor
     private static func inProcessAccessibilityParent(_ obj: AnyObject) -> AnyObject? {
-        if let el = obj as? NSAccessibilityElementProtocol {
-            return el.accessibilityParent() as AnyObject?
+        if let el = obj as? NSAccessibilityElementProtocol, let parent = el.accessibilityParent() {
+            return parent as AnyObject
         }
         if let proto = obj as? NSAccessibilityProtocol, let parent = proto.accessibilityParent() {
-            return parent as AnyObject?
+            return parent as AnyObject
+        }
+        if let parent = inProcessPerformObjectSelector(obj, selAccessibilityParent) {
+            return parent as AnyObject
         }
         return nil
     }
 
     @MainActor
     private static func inProcessAccessibilityTitle(_ obj: AnyObject) -> String {
-        guard let proto = obj as? NSAccessibilityProtocol, let title = proto.accessibilityTitle() else {
-            return ""
+        if let proto = obj as? NSAccessibilityProtocol, let title = proto.accessibilityTitle() {
+            return title
         }
-        return title
+        if let raw = inProcessPerformObjectSelector(obj, selAccessibilityTitle) {
+            if let str = raw as? String {
+                return str
+            }
+            if let nsStr = raw as? NSString {
+                return nsStr as String
+            }
+        }
+        return ""
     }
 
     @MainActor
     private static func inProcessAccessibilityLabel(_ obj: AnyObject) -> String {
-        guard let proto = obj as? NSAccessibilityProtocol, let label = proto.accessibilityLabel() else {
-            return ""
+        if let proto = obj as? NSAccessibilityProtocol, let label = proto.accessibilityLabel() {
+            return label
         }
-        return label
+        if let raw = inProcessPerformObjectSelector(obj, selAccessibilityLabel) {
+            if let str = raw as? String {
+                return str
+            }
+            if let nsStr = raw as? NSString {
+                return nsStr as String
+            }
+        }
+        return ""
     }
 
     @MainActor
-    private static func inProcessAccessibilityValueString(_ obj: AnyObject) -> String {
-        guard let proto = obj as? NSAccessibilityProtocol, let raw = proto.accessibilityValue() else {
-            return ""
-        }
+    private static func inProcessStringFromAccessibilityValue(_ raw: Any?) -> String {
+        guard let raw else { return "" }
         if let str = raw as? String {
             return str
+        }
+        if let nsStr = raw as? NSString {
+            return nsStr as String
         }
         if let attr = raw as? NSAttributedString {
             return attr.string
         }
+        if let num = raw as? NSNumber {
+            return num.stringValue
+        }
         return ""
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityValueString(_ obj: AnyObject) -> String {
+        if let proto = obj as? NSAccessibilityProtocol {
+            let val = inProcessStringFromAccessibilityValue(proto.accessibilityValue())
+            if !val.isEmpty {
+                return val
+            }
+        }
+        return inProcessStringFromAccessibilityValue(
+            inProcessPerformObjectSelector(obj, selAccessibilityValue)
+        )
+    }
+
+    @MainActor
+    private static func inProcessAccessibilityChildren(_ obj: AnyObject) -> [AnyObject] {
+        if let proto = obj as? NSAccessibilityProtocol, let children = proto.accessibilityChildren() {
+            return children.map { $0 as AnyObject }
+        }
+        if let raw = inProcessPerformObjectSelector(obj, selAccessibilityChildren) {
+            if let arr = raw as? [Any] {
+                return arr.map { $0 as AnyObject }
+            }
+            if let nsArr = raw as? NSArray {
+                return nsArr.map { $0 as AnyObject }
+            }
+        }
+        return []
     }
 
     @MainActor
@@ -1484,17 +1617,15 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             cursor += 1
             visited += 1
 
-            guard let proto = current as? NSAccessibilityProtocol,
-                  let children = proto.accessibilityChildren()
-            else {
+            let children = inProcessAccessibilityChildren(current)
+            guard !children.isEmpty else {
                 continue
             }
 
-            for childAny in children {
+            for child in children {
                 if SCKWatch.monotonicNow() >= deadline || snippets.count >= maxSnippetItems {
                     break
                 }
-                let child = childAny as AnyObject
                 let childID = ObjectIdentifier(child)
                 guard !seen.contains(childID) else { continue }
                 seen.insert(childID)

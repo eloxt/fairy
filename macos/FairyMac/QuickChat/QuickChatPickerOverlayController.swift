@@ -845,6 +845,7 @@ public final class QuickChatPickerOverlayController {
         self.lastAppliedCancelEpoch = probeEngine.currentCancelEpoch
         self.lastAppliedProbeGeneration = 0
 
+        LiveQuickChatAXElementReader.ensureInProcessEnhancedAccessibilityEnabled()
         rebuildOverlayPanels()
         probeEngine.setExcludedWindowIDs(overlayWindowNumbers.union(extraExcludedWindowIDs))
         installMonitorsIfNeeded()

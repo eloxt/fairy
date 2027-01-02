@@ -125,6 +125,18 @@ func TestValidateAndSanitizeEphemeralContextPreservesContentAndEnforcesProtocolS
 		t.Fatalf("expected normalized http://EXAMPLE.COM/path, got %+v", upperScheme)
 	}
 
+	// Valid IPv6 URL with port is preserved verbatim
+	ipv6Res, err := ValidateAndSanitizeEphemeralContext(&protocol.EphemeralContextDTO{
+		AppName:    "Browser",
+		BrowserURL: "http://[::1]:8080/path",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error for valid IPv6 URL: %v", err)
+	}
+	if ipv6Res == nil || ipv6Res.BrowserURL != "http://[::1]:8080/path" {
+		t.Fatalf("expected IPv6 URL preserved verbatim, got %+v", ipv6Res)
+	}
+
 	block := FormatEphemeralContextBlock(ec)
 	if !strings.Contains(block, `policy="current_turn_reference_only_never_persist"`) {
 		t.Fatalf("missing policy header in ephemeral block: %q", block)

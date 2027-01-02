@@ -3,6 +3,7 @@ import CoreGraphics
 import FairyCore
 import Foundation
 import os
+import SwiftUI
 import XCTest
 @testable import Fairy
 
@@ -2641,6 +2642,168 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertEqual(stage3NoFlightSet, [floatingPanelID], "Stage 3 repick with no flight panel must only exclude visible floating panel")
         XCTAssertFalse(stage3NoFlightSet.contains(repickFlightID))
         XCTAssertFalse(stage3NoFlightSet.contains(fairyMainWinID))
+    }
+
+    // MARK: - 22. R3 In-Process SwiftUI NSHostingView & SwiftUI.AccessibilityNode Probing (P1-R2-1)
+
+    @MainActor
+    func test22_R3InProcessSwiftUINSHostingViewProbing() async throws {
+        struct SampleSwiftUIInspectView: View {
+            var body: some View {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Fairy SwiftUI Header")
+                        .font(.headline)
+                        .frame(width: 260, height: 48, alignment: .leading)
+                    Button("Inspect SwiftUI Action") {}
+                        .frame(width: 220, height: 44)
+                }
+                .padding(.top, 24)
+                .padding(.leading, 24)
+                .frame(width: 380, height: 240, alignment: .topLeading)
+                .accessibilityElement(children: .contain)
+            }
+        }
+
+        let primaryScreenFrame = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let primaryH = primaryScreenFrame.height
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        let winOriginX = primaryScreenFrame.minX + min(140, max(20, primaryScreenFrame.width - 420))
+        let winOriginY = primaryScreenFrame.minY + min(200, max(20, primaryScreenFrame.height - 300))
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: winOriginX, y: winOriginY, width: 380, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.title = "Fairy SwiftUI Window"
+        hostWindow.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(rootView: SampleSwiftUIInspectView())
+        hostingView.frame = NSRect(x: 0, y: 0, width: 380, height: 240)
+        hostWindow.contentView = hostingView
+        hostWindow.orderBack(nil)
+        defer {
+            hostWindow.orderOut(nil)
+            hostWindow.close()
+        }
+        hostWindow.displayIfNeeded()
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let overlayPanel = QuickChatPickerOverlayPanel(screenFrame: primaryScreenFrame)
+        overlayPanel.orderFrontRegardless()
+        defer {
+            overlayPanel.orderOut(nil)
+            overlayPanel.close()
+        }
+
+        XCTAssertGreaterThan(hostWindow.windowNumber, 0)
+        XCTAssertGreaterThan(overlayPanel.windowNumber, 0)
+        let hostWindowID = CGWindowID(hostWindow.windowNumber)
+        let overlayWindowID = CGWindowID(overlayPanel.windowNumber)
+
+        let contentScreenRect = hostWindow.contentRect(forFrameRect: hostWindow.frame)
+        let textAppKitPoint = CGPoint(x: contentScreenRect.minX + 100, y: contentScreenRect.maxY - 48)
+        let buttonAppKitPoint = CGPoint(x: contentScreenRect.minX + 120, y: contentScreenRect.maxY - 94)
+
+        XCTAssertNil(
+            overlayPanel.accessibilityHitTest(buttonAppKitPoint),
+            "Overlay panel must return nil from accessibilityHitTest so SwiftUI host window is probed cleanly"
+        )
+
+        let overlayCGBounds = QuickChatCoordinateSpace.appKitToCG(rect: overlayPanel.frame, primaryHeight: primaryH)
+        let hostCGBounds = QuickChatCoordinateSpace.appKitToCG(rect: hostWindow.frame, primaryHeight: primaryH)
+
+        let overlayCandidate = QuickChatWindowCandidate(
+            windowID: overlayWindowID,
+            ownerPID: ownPID,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "",
+            cgBounds: overlayCGBounds,
+            layer: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 2
+        )
+        let hostCandidate = QuickChatWindowCandidate(
+            windowID: hostWindowID,
+            ownerPID: ownPID,
+            bundleID: "com.eloxt.fairy",
+            appName: "Fairy",
+            windowTitle: "",
+            cgBounds: hostCGBounds,
+            layer: 0
+        )
+
+        let liveReader = LiveQuickChatAXElementReader()
+        let engine = QuickChatElementProbeEngine(
+            windowListProvider: StaticWindowListProvider(windows: [overlayCandidate, hostCandidate]),
+            axReader: liveReader,
+            isAXTrusted: { true }
+        )
+        engine.setExcludedWindowIDs([overlayWindowID])
+
+        // 1. Direct chain check on SwiftUI Button & Text: non-empty real AX role via selector fallback on SwiftUI.AccessibilityNode
+        let buttonCGPoint = QuickChatCoordinateSpace.appKitToCG(point: buttonAppKitPoint, primaryHeight: primaryH)
+        let buttonChain = liveReader.readElementChain(
+            pid: ownPID,
+            windowID: hostWindowID,
+            cgPoint: buttonCGPoint,
+            windowBounds: hostCGBounds,
+            primaryScreenHeight: primaryH,
+            timeout: 0.035,
+            maxDepth: 6
+        )
+        XCTAssertFalse(buttonChain.isEmpty, "SwiftUI NSHostingView button probe must return a non-empty AX chain")
+        let buttonRoles = Set(buttonChain.map(\.role).filter { !$0.isEmpty })
+        XCTAssertFalse(buttonRoles.isEmpty, "SwiftUI.AccessibilityNode must expose real non-empty accessibilityRole")
+        XCTAssertTrue(
+            buttonRoles.contains("AXButton") || buttonRoles.contains("AXGroup"),
+            "Expected AXButton/AXGroup in SwiftUI button chain, got roles=\(buttonRoles)"
+        )
+
+        // 2. Main-thread probe on SwiftUI Button & Text
+        let mainBtnStart = SCKWatch.monotonicNow()
+        let mainBtnResult = engine.probeSync(atAppKitPoint: buttonAppKitPoint, primaryScreenHeight: primaryH)
+        XCTAssertLessThan(SCKWatch.monotonicNow() - mainBtnStart, 0.5)
+        XCTAssertEqual(mainBtnResult?.kind, .element, "SwiftUI Button must resolve as .element, not .window fallback")
+        XCTAssertEqual(mainBtnResult?.windowID, hostWindowID)
+        XCTAssertEqual(mainBtnResult?.windowTitle, "Fairy SwiftUI Window")
+        XCTAssertTrue(
+            (mainBtnResult?.snippet.contains("Inspect SwiftUI Action") == true)
+                || (mainBtnResult?.extractedText.contains("Inspect SwiftUI Action") == true),
+            "Expected SwiftUI Button text, got snippet='\(mainBtnResult?.snippet ?? "")' text='\(mainBtnResult?.extractedText ?? "")'"
+        )
+
+        let mainTextResult = engine.probeSync(atAppKitPoint: textAppKitPoint, primaryScreenHeight: primaryH)
+        XCTAssertEqual(mainTextResult?.kind, .element, "SwiftUI Text must resolve as .element, not .window fallback")
+        XCTAssertEqual(mainTextResult?.windowTitle, "Fairy SwiftUI Window")
+        XCTAssertTrue(
+            (mainTextResult?.snippet.contains("Fairy SwiftUI Header") == true)
+                || (mainTextResult?.extractedText.contains("Fairy SwiftUI Header") == true),
+            "Expected SwiftUI Text copy, got snippet='\(mainTextResult?.snippet ?? "")' text='\(mainTextResult?.extractedText ?? "")'"
+        )
+
+        // 3. Background-thread probe on SwiftUI Button & Text (exercises main-thread deadline bridge)
+        let bgResults: (QuickChatProbeResult?, QuickChatProbeResult?, TimeInterval) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let start = SCKWatch.monotonicNow()
+                let btnRes = engine.probeSync(atAppKitPoint: buttonAppKitPoint, primaryScreenHeight: primaryH)
+                let txtRes = engine.probeSync(atAppKitPoint: textAppKitPoint, primaryScreenHeight: primaryH)
+                continuation.resume(returning: (btnRes, txtRes, SCKWatch.monotonicNow() - start))
+            }
+        }
+        XCTAssertLessThan(bgResults.2, 0.5, "Background-thread SwiftUI probes must return promptly with zero deadlock")
+        XCTAssertEqual(bgResults.0?.kind, .element)
+        XCTAssertEqual(bgResults.0?.windowTitle, "Fairy SwiftUI Window")
+        XCTAssertTrue(
+            (bgResults.0?.snippet.contains("Inspect SwiftUI Action") == true)
+                || (bgResults.0?.extractedText.contains("Inspect SwiftUI Action") == true),
+            "Expected SwiftUI Button copy from background probe, got snippet='\(bgResults.0?.snippet ?? "")' text='\(bgResults.0?.extractedText ?? "")'"
+        )
+        XCTAssertEqual(bgResults.1?.kind, .element)
+        XCTAssertTrue(
+            (bgResults.1?.snippet.contains("Fairy SwiftUI Header") == true)
+                || (bgResults.1?.extractedText.contains("Fairy SwiftUI Header") == true),
+            "Expected SwiftUI Text copy from background probe, got snippet='\(bgResults.1?.snippet ?? "")' text='\(bgResults.1?.extractedText ?? "")'"
+        )
     }
 
     @MainActor
